@@ -1,0 +1,18 @@
+[package]
+name = "stream-ring"
+version = "0.1.0"
+description = "Single-producer single-consumer ring for streaming primitive samples, written with non-temporal stores"
+keywords = ["non-temporal", "streaming-stores", "spsc", "ring-buffer", "real-time"]
+categories = ["concurrency", "data-structures"]
+edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+
+[lints]
+workspace = true

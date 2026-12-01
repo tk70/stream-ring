@@ -1,0 +1,21 @@
+[package]
+name = "stream-ring-bench"
+version = "0.0.0"
+description = "Benchmarks for stream-ring (not published)"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+stream-ring = { path = "../stream-ring" }
+
+# Otherwise `cargo bench -- <args>` also hands the args to libtest for this lib, which rejects them.
+[lib]
+bench = false
+
+[[bench]]
+name = "throughput"
+harness = false
+
+# Not the workspace lints: benchmark code doesn't need docs on every item.
+[lints]

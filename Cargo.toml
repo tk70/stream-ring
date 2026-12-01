@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["stream-ring", "bench"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+readme = "README.md"
+repository = "https://github.com/tk70/stream-ring"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
