@@ -232,3 +232,18 @@ fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
 fn elements<T>(bytes: &[MaybeUninit<u8>]) -> &[T] {
     unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
 }
+
+/// ```compile_fail,E0080
+/// stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// ```
+/// ```compile_fail,E0080
+/// stream_ring::fixed::StreamRing::<[u8; 256], 1>::new(1);
+/// ```
+/// ```compile_fail,E0080
+/// stream_ring::fixed::StreamRing::<(), 1>::new(1);
+/// ```
+/// ```compile_fail,E0080
+/// stream_ring::fixed::StreamRing::<f32, 0>::new(1);
+/// ```
+#[cfg(doctest)]
+pub struct RejectedElements;

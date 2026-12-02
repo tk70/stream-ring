@@ -1,5 +1,3 @@
-#![allow(missing_docs)]
-
 use std::{hint, thread};
 
 use stream_ring::fixed::StreamRing;

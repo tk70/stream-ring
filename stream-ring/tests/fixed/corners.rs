@@ -1,0 +1,131 @@
+use stream_ring::fixed::StreamRing;
+
+#[test]
+fn line_sized_elements() {
+    let (mut producer, mut consumer) = StreamRing::<[u64; 16], 1>::new(4);
+    assert_eq!(producer.capacity(), 4);
+
+    // Every element fills a line, so nothing is ever staged.
+    assert!(producer.push([[1; 16]]));
+    assert_eq!(consumer.slots(), 1);
+    assert!(producer.push_entire_slice(&[&[[2; 16], [3; 16], [4; 16]]]));
+    assert!(producer.is_full());
+
+    assert_eq!(consumer.pop(), Some([[1; 16]]));
+    assert_eq!(consumer.pop(), Some([[2; 16]]));
+    assert!(producer.push_entire_slice(&[&[[5; 16], [6; 16]]]));
+
+    let chunk = consumer.read_chunk(4).unwrap();
+    let (first, second) = chunk.as_slices(0);
+    assert_eq!(first, [[3; 16], [4; 16]]);
+    assert_eq!(second, [[5; 16], [6; 16]]);
+}
+
+#[test]
+fn byte_elements() {
+    let (mut producer, mut consumer) = StreamRing::<u8, 1>::new(128);
+    let input: Vec<u8> = (0..128).collect();
+
+    assert!(producer.push_entire_slice(&[&input[..127]]));
+    assert_eq!(consumer.slots(), 0);
+    assert!(producer.push([127]));
+    assert_eq!(consumer.slots(), 128);
+
+    let mut output = [0; 128];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output, input[..]);
+}
+
+#[test]
+fn partial_visibility() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
+    let input: Vec<u32> = (0..64).collect();
+
+    assert!(producer.push_entire_slice(&[&input[0..5]]));
+    assert_eq!(consumer.slots(), 0);
+    producer.flush();
+    assert_eq!(consumer.slots(), 5);
+
+    // The flushed line is partly visible, so the rest of it is published as it is pushed.
+    assert!(producer.push_entire_slice(&[&input[5..7]]));
+    assert_eq!(consumer.slots(), 7);
+
+    // Up to the line end is published, the rest is staged.
+    assert!(producer.push_entire_slice(&[&input[7..40]]));
+    assert_eq!(consumer.slots(), 32);
+    producer.flush();
+    assert_eq!(consumer.slots(), 40);
+
+    let mut output = [0; 40];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output, input[..40]);
+}
+
+#[test]
+fn flush_without_staged_elements() {
+    let (mut producer, consumer) = StreamRing::<u32, 1>::new(64);
+    producer.flush();
+    assert_eq!(consumer.slots(), 0);
+
+    assert!(producer.push_entire_slice(&[&[0; 32]]));
+    producer.flush();
+    producer.flush();
+    assert_eq!(consumer.slots(), 32);
+
+    // Line aligned again, so the next element is staged.
+    assert!(producer.push([0]));
+    assert_eq!(consumer.slots(), 32);
+}
+
+#[test]
+fn staged_elements_take_room() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(32);
+    assert!(producer.push_entire_slice(&[&[0; 20]]));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 0));
+
+    // Too large to fit next to the staged elements: the push fails and publishes them.
+    assert!(!producer.push_entire_slice(&[&[0; 32]]));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 20));
+
+    consumer.read_chunk(20).unwrap().commit_all();
+    assert!(producer.push_entire_slice(&[&[0; 32]]));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 12));
+}
+
+#[test]
+fn partial_push_completes_staged_line() {
+    let (mut producer, consumer) = StreamRing::<u32, 1>::new(32);
+    assert!(producer.push_entire_slice(&[&[0; 20]]));
+    assert_eq!(producer.push_partial_slice(&[&[0; 32]]), 12);
+    assert_eq!((producer.slots(), consumer.slots()), (0, 32));
+}
+
+#[test]
+fn push_larger_than_capacity() {
+    let (mut producer, consumer) = StreamRing::<u32, 1>::new(32);
+    assert!(producer.push([7]));
+    assert!(!producer.push_entire_slice(&[&[0; 33]]));
+    assert_eq!(consumer.slots(), 1);
+}
+
+#[test]
+fn drop_flushes() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(32);
+    assert!(producer.push_entire_slice(&[&[1, 2, 3]]));
+    drop(producer);
+    assert!(consumer.is_abandoned());
+
+    let mut output = [0; 3];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output, [1, 2, 3]);
+}
+
+#[test]
+fn empty_slices() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(32);
+    assert!(producer.push_entire_slice(&[&[], &[]]));
+    assert_eq!(producer.push_partial_slice(&[&[], &[]]), 0);
+    assert!(consumer.pop_entire_slice(&mut [&mut [], &mut []]));
+    assert_eq!(consumer.pop_partial_slice(&mut [&mut [], &mut []]), 0);
+    assert_eq!((producer.slots(), consumer.slots()), (32, 0));
+}

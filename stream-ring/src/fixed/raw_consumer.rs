@@ -1,6 +1,6 @@
 use core::mem::MaybeUninit;
 use core::slice;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{Ordering, fence};
 use std::sync::Arc;
 
 use super::shared::Shared;
@@ -55,7 +55,13 @@ impl<const N: usize> Consumer<N> {
     }
 
     pub(crate) fn is_abandoned(&self) -> bool {
-        Arc::strong_count(&self.shared) < 2
+        let abandoned = Arc::strong_count(&self.shared) < 2;
+        if abandoned {
+            // `strong_count` is a Relaxed load. The fence pairs it with the Release decrement in
+            // the producer's drop, so the flush in that drop is visible to the reads that follow.
+            fence(Ordering::Acquire);
+        }
+        abandoned
     }
 
     pub(crate) fn release(&mut self, len: u64) {

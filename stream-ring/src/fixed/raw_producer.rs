@@ -24,6 +24,9 @@ impl<const N: usize> Producer<N> {
     /// Every pointer in `input` is valid for reads of `byte_len` bytes.
     pub(crate) unsafe fn push(&mut self, input: [*const u8; N], byte_len: u64) -> bool {
         if byte_len > self.free() {
+            // Let the consumer drain the staged bytes. A push that fits only without them would
+            // otherwise fail until the user flushes.
+            self.flush();
             return false;
         }
         let mut head = self.head();
@@ -137,5 +140,11 @@ impl<const N: usize> Producer<N> {
     fn ring_at(&self, channel: usize, offset: u64) -> *mut u8 {
         let ring = self.shared.rings[channel].as_ptr().cast_mut().cast::<u8>();
         ring.wrapping_add((offset & self.shared.mask) as usize)
+    }
+}
+
+impl<const N: usize> Drop for Producer<N> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
