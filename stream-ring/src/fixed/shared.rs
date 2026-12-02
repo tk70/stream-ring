@@ -14,8 +14,8 @@ impl Line {
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-// Positions are in bytes. Elements are a power of two no larger than a line, so every
-// line boundary is an element boundary and `head` always ends on a whole element.
+// Positions are in bytes. `head` can end inside an element, and the consumer reads only the
+// whole elements before it.
 pub(crate) struct Shared<const N: usize> {
     pub(crate) rings: [Box<[UnsafeCell<Line>]>; N],
     pub(crate) mask: u64, // ring length in bytes - 1; the length is a power of two

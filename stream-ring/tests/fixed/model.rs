@@ -1,24 +1,37 @@
-use stream_ring::fixed::StreamRing;
+use std::array;
+
+use stream_ring::fixed::{ReadChunk, StreamRing};
 
 const CAPACITY: usize = 64;
-const LINE: usize = 32; // u32 elements per 128-byte line
+const LINE: usize = 128;
 
-// Stream positions in elements. A line becomes readable when it fills or on `flush`. After a
+// Stream positions in bytes. A line becomes readable when it fills or on `flush`. After a
 // `flush`, the rest of that line is readable as soon as it is pushed. A failed push flushes.
 #[derive(Default)]
-struct Model {
+struct Model<const K: usize> {
     pushed: usize,
     published: usize,
     popped: usize,
 }
 
-impl Model {
+impl<const K: usize> Model<K> {
+    const SIZE: usize = size_of::<[u32; K]>();
+    const RING: usize = (CAPACITY * Self::SIZE).next_power_of_two();
+
     fn free(&self) -> usize {
-        CAPACITY - (self.pushed - self.popped)
+        (Self::RING - (self.pushed - self.popped)) / Self::SIZE
     }
 
     fn readable(&self) -> usize {
-        self.published - self.popped
+        (self.published - self.popped) / Self::SIZE
+    }
+
+    fn to_push(&self, len: usize) -> [Vec<[u32; K]>; 2] {
+        stream(self.pushed / Self::SIZE, len)
+    }
+
+    fn to_pop(&self, len: usize) -> [Vec<[u32; K]>; 2] {
+        stream(self.popped / Self::SIZE, len)
     }
 
     fn push(&mut self, len: usize) -> bool {
@@ -26,7 +39,7 @@ impl Model {
             self.flush();
             return false;
         }
-        self.pushed += len;
+        self.pushed += len * Self::SIZE;
         if !self.published.is_multiple_of(LINE) {
             self.published = self.pushed.min(self.published.next_multiple_of(LINE));
         }
@@ -38,6 +51,10 @@ impl Model {
 
     fn flush(&mut self) {
         self.published = self.pushed;
+    }
+
+    fn pop(&mut self, len: usize) {
+        self.popped += len * Self::SIZE;
     }
 }
 
@@ -53,67 +70,106 @@ impl Random {
     }
 }
 
-// Channel 0 carries the stream position, channel 1 its bitwise inverse.
-fn stream(start: usize, len: usize) -> [Vec<u32>; 2] {
-    let values: Vec<u32> = (start..start + len).map(|i| i as u32).collect();
-    let inverted = values.iter().map(|x| !x).collect();
-    [values, inverted]
+// Consecutive integers cut into elements. Channel 0 counts from 0, channel 1 from 1 << 31.
+fn stream<const K: usize>(start: usize, len: usize) -> [Vec<[u32; K]>; 2] {
+    array::from_fn(|channel| {
+        let first = ((channel << 31) + start * K) as u32;
+        let words: Vec<u32> = (first..first + (len * K) as u32).collect();
+        words.as_chunks().0.to_vec()
+    })
+}
+
+fn check_slices<const K: usize>(chunk: &ReadChunk<'_, [u32; K], 2>, expected: &[Vec<[u32; K]>; 2]) {
+    for (channel, expected) in expected.iter().enumerate() {
+        let (first, second) = chunk.as_slices(channel);
+        assert_eq!([first, second].concat(), *expected);
+    }
+}
+
+// `as_slices` takes only power-of-two elements.
+fn skip_slices<const K: usize>(_: &ReadChunk<'_, [u32; K], 2>, _: &[Vec<[u32; K]>; 2]) {}
+
+#[test]
+fn model_4_bytes() {
+    model::<1>(check_slices);
 }
 
 #[test]
-fn model() {
-    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(CAPACITY);
-    let mut model = Model::default();
+fn model_12_bytes() {
+    model::<3>(skip_slices);
+}
+
+#[test]
+fn model_24_bytes() {
+    model::<6>(skip_slices);
+}
+
+#[test]
+fn model_56_bytes() {
+    model::<14>(skip_slices);
+}
+
+#[test]
+fn model_124_bytes() {
+    model::<31>(skip_slices);
+}
+
+fn model<const K: usize>(check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec<[u32; K]>; 2])) {
+    let (mut producer, mut consumer) = StreamRing::<[u32; K], 2>::new(CAPACITY);
+    let mut model = Model::<K>::default();
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
 
     for _ in 0..100_000 {
         match random.below(7) {
+            // push one
             0 => {
-                let [value, inverted] = stream(model.pushed, 1);
-                assert_eq!(producer.push([value[0], inverted[0]]), model.push(1));
+                let [a, b] = model.to_push(1);
+                assert_eq!(producer.push([a[0], b[0]]), model.push(1));
             }
+            // push entire slice of random count
             1 => {
-                let [values, inverted] = stream(model.pushed, random.below(80));
-                let pushed = model.push(values.len());
-                assert_eq!(producer.push_entire_slice(&[&values, &inverted]), pushed);
+                let [a, b] = model.to_push(random.below(80));
+                let pushed = model.push(a.len());
+                assert_eq!(producer.push_entire_slice(&[&a, &b]), pushed);
             }
+            // push partial slice of random count
             2 => {
-                let [values, inverted] = stream(model.pushed, random.below(80));
-                let len = values.len().min(model.free());
-                assert_eq!(producer.push_partial_slice(&[&values, &inverted]), len);
+                let [a, b] = model.to_push(random.below(80));
+                let len = a.len().min(model.free());
+                assert_eq!(producer.push_partial_slice(&[&a, &b]), len);
                 model.push(len);
             }
+            // flush
             3 => {
                 producer.flush();
                 model.flush();
             }
+            // pop one
             4 => match consumer.pop() {
                 Some(value) => {
-                    let [expected, inverted] = stream(model.popped, 1);
-                    assert_eq!(value, [expected[0], inverted[0]]);
-                    model.popped += 1;
+                    let [a, b] = model.to_pop(1);
+                    assert_eq!(value, [a[0], b[0]]);
+                    model.pop(1);
                 }
                 None => assert_eq!(model.readable(), 0),
             },
+            // pop partial slice of random count
             5 => {
                 let len = random.below(48);
-                let (mut values, mut inverted) = (vec![0; len], vec![0; len]);
-                let popped = consumer.pop_partial_slice(&mut [&mut values, &mut inverted]);
+                let (mut a, mut b) = (vec![[0; K]; len], vec![[0; K]; len]);
+                let popped = consumer.pop_partial_slice(&mut [&mut a, &mut b]);
                 assert_eq!(popped, len.min(model.readable()));
-                let expected = stream(model.popped, popped);
-                assert_eq!([&values[..popped], &inverted[..popped]], expected);
-                model.popped += popped;
+                assert_eq!([&a[..popped], &b[..popped]], model.to_pop(popped));
+                model.pop(popped);
             }
+            // read chunk of random count, commit random part of it
             _ => {
                 let len = random.below(model.readable() + 1);
                 let chunk = consumer.read_chunk(len).unwrap();
-                for (channel, expected) in stream(model.popped, len).iter().enumerate() {
-                    let (first, second) = chunk.as_slices(channel);
-                    assert_eq!([first, second].concat(), *expected);
-                }
+                check_chunk(&chunk, &model.to_pop(len));
                 let committed = random.below(len + 1);
                 chunk.commit(committed);
-                model.popped += committed;
+                model.pop(committed);
             }
         }
         assert_eq!(consumer.slots(), model.readable());

@@ -37,6 +37,56 @@ fn byte_elements() {
 }
 
 #[test]
+fn odd_sized_elements() {
+    #[derive(Clone, Copy, Default, PartialEq, Debug)]
+    struct Sample {
+        id: u64,
+        time: f64,
+        position: [f32; 3],
+        velocity: [f32; 3],
+        temperature: f32,
+        count: u32,
+        channel: u16,
+        valid: bool,
+    }
+    assert_eq!(size_of::<Sample>(), 56);
+
+    let samples: Vec<Sample> = (0..21u16)
+        .map(|i| Sample {
+            id: 1000 + u64::from(i),
+            time: f64::from(i) / 48_000.0,
+            position: [f32::from(i), -1.5, 0.25],
+            velocity: [0.0, f32::from(i) * 2.0, 9.81],
+            temperature: 21.5 + f32::from(i),
+            count: u32::from(i) * 7,
+            channel: i % 4,
+            valid: i % 3 != 0,
+        })
+        .collect();
+
+    // 10 samples need 560 bytes. The ring rounds that up to 1024 bytes, which hold 18 samples.
+    let (mut producer, mut consumer) = StreamRing::<Sample, 1>::new(10);
+    assert_eq!(producer.capacity(), 18);
+
+    // 3 samples take 168 bytes. The first 128-byte line is published, holding 2 whole samples.
+    assert!(producer.push_entire_slice(&[&samples[..3]]));
+    assert_eq!(consumer.slots(), 2);
+    producer.flush();
+    assert_eq!(consumer.slots(), 3);
+    for sample in &samples[..3] {
+        assert_eq!(consumer.pop(), Some([*sample]));
+    }
+
+    // Sample 18 starts at ring byte 1008 and continues at the ring start.
+    assert!(producer.push_entire_slice(&[&samples[3..]]));
+    assert!(producer.is_full());
+    producer.flush();
+    let mut output = [Sample::default(); 18];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output, samples[3..]);
+}
+
+#[test]
 fn partial_visibility() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
     let input: Vec<u32> = (0..64).collect();

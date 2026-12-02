@@ -11,7 +11,7 @@ use std::sync::Arc;
 const fn elem_bytes<T, const N: usize>() -> u64 {
     assert!(N > 0);
     let size = size_of::<T>() as u64;
-    assert!(size.is_power_of_two() && size <= shared::LINE_BYTES);
+    assert!(size > 0 && size <= shared::LINE_BYTES);
     size
 }
 
@@ -104,7 +104,7 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         if self.is_empty() {
             return None;
         }
-        Some(array::from_fn(|channel| self.slices(channel, 1).0[0]))
+        Some(array::from_fn(|channel| self.element(channel)))
     }
 
     pub fn pop_entire_slice(&mut self, output: &mut [&mut [T]; N]) -> bool {
@@ -149,12 +149,23 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
     }
 
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
+        let bytes = count as u64 * Self::ELEM_BYTES;
         for (channel, out) in output.iter_mut().enumerate() {
-            let (first, second) = self.slices(channel, count);
-            out[..first.len()].copy_from_slice(first);
-            out[first.len()..count].copy_from_slice(second);
+            let (first, second) = self.raw.slices(channel, bytes);
+            join(first, second, bytes_mut(&mut out[..count]));
         }
         self.release(count);
+    }
+
+    fn element(&self, channel: usize) -> T {
+        let (first, second) = self.raw.slices(channel, Self::ELEM_BYTES);
+        // Power-of-two elements never straddle the ring end. The size check folds at compile time.
+        if Self::ELEM_BYTES.is_power_of_two() || second.is_empty() {
+            return elements(first)[0];
+        }
+        let mut value = MaybeUninit::uninit();
+        join(first, second, bytes_mut(slice::from_mut(&mut value)));
+        unsafe { value.assume_init() }
     }
 
     fn slices(&self, channel: usize, count: usize) -> (&[T], &[T]) {
@@ -185,10 +196,12 @@ pub struct ReadChunk<'a, T: Copy, const N: usize> {
 
 impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
     pub fn as_slices(&self, channel: usize) -> (&[T], &[T]) {
+        const { assert!(size_of::<T>().is_power_of_two()) };
         self.consumer.slices(channel, self.len)
     }
 
     pub fn as_raw(&self, channel: usize) -> RawChannel<'_, T> {
+        const { assert!(size_of::<T>().is_power_of_two()) };
         self.consumer.raw_channel(channel, self.len)
     }
 
@@ -233,8 +246,24 @@ fn elements<T>(bytes: &[MaybeUninit<u8>]) -> &[T] {
     unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
 }
 
+// Only for writing ring bytes the producer published: whole elements.
+fn bytes_mut<T>(elements: &mut [T]) -> &mut [MaybeUninit<u8>] {
+    unsafe { slice::from_raw_parts_mut(elements.as_mut_ptr().cast(), size_of_val(elements)) }
+}
+
+fn join(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeUninit<u8>]) {
+    let (out_first, out_second) = out.split_at_mut(first.len());
+    out_first.copy_from_slice(first);
+    out_second.copy_from_slice(second);
+}
+
 /// ```compile_fail,E0080
-/// stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// let (_, mut consumer) = stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// consumer.read_chunk(0).unwrap().as_slices(0);
+/// ```
+/// ```compile_fail,E0080
+/// let (_, mut consumer) = stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// consumer.read_chunk(0).unwrap().as_raw(0);
 /// ```
 /// ```compile_fail,E0080
 /// stream_ring::fixed::StreamRing::<[u8; 256], 1>::new(1);
