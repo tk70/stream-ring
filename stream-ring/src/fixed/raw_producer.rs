@@ -1,30 +1,9 @@
-use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use super::shared::{LINE_BYTES, Line, Shared};
 use crate::nt;
-pub(crate) use crate::nt::LINE_BYTES;
-
-#[repr(C, align(128))]
-pub(crate) struct Line(pub(crate) [MaybeUninit<u8>; LINE_BYTES as usize]);
-
-#[repr(align(128))]
-pub(crate) struct CachePadded<T>(pub(crate) T);
-
-// Positions are in bytes. Elements are a power of two no larger than a line, so every
-// line boundary is an element boundary and `head` always ends on a whole element.
-pub(crate) struct Shared<const N: usize> {
-    pub(crate) rings: [Box<[UnsafeCell<Line>]>; N],
-    pub(crate) mask: u64, // ring length in bytes - 1; the length is a power of two
-    pub(crate) head: CachePadded<AtomicU64>,
-    pub(crate) tail: CachePadded<AtomicU64>,
-}
-
-// SAFETY: the producer writes only past `head`, into bytes the consumer has released, and the
-// consumer reads only between `tail` and `head`, so the threads never touch the same bytes.
-unsafe impl<const N: usize> Sync for Shared<N> {}
 
 pub(crate) struct Producer<const N: usize> {
     shared: Arc<Shared<N>>,
@@ -33,21 +12,23 @@ pub(crate) struct Producer<const N: usize> {
 }
 
 impl<const N: usize> Producer<N> {
+    pub(crate) fn new(shared: Arc<Shared<N>>) -> Self {
+        Self {
+            shared,
+            staging: [Line::UNINIT; N],
+            staged: 0,
+        }
+    }
+
     /// # SAFETY
     /// Every pointer in `input` is valid for reads of `byte_len` bytes.
     pub(crate) unsafe fn push(&mut self, input: [*const u8; N], byte_len: u64) -> bool {
-        let head = self.shared.head.0.load(Ordering::Relaxed);
-        let tail = self.shared.tail.0.load(Ordering::Acquire);
-        let capacity = self.shared.mask + 1; // bytes
-
-        debug_assert!(head >= tail);
-        let start = head + self.staged; // stream position of input[0]
-        let end = start + byte_len;
-        // Staged bytes count as used, so `flush` never needs room of its own.
-        if end - tail > capacity {
+        if byte_len > self.free() {
             return false;
         }
-        let mut head = head;
+        let mut head = self.head();
+        let start = head + self.staged; // stream position of input[0]
+        let end = start + byte_len;
 
         // The user might have used `flush` leaving the tile partially visible. Finish it with plain stores.
         let partially_visible = head % LINE_BYTES;
@@ -89,7 +70,7 @@ impl<const N: usize> Producer<N> {
         if self.staged == 0 {
             return;
         }
-        let head = self.shared.head.0.load(Ordering::Relaxed);
+        let head = self.head();
         // The push that staged these bytes already made room for them.
         self.copy_to_ring(self.staged_lines(), head, self.staged);
 
@@ -99,6 +80,25 @@ impl<const N: usize> Producer<N> {
             .0
             .store(head + self.staged, Ordering::Release);
         self.staged = 0;
+    }
+
+    /// Bytes that can be pushed. Staged bytes count as used, so `flush` never needs room of its own.
+    pub(crate) fn free(&self) -> u64 {
+        let tail = self.shared.tail.0.load(Ordering::Acquire);
+        self.capacity() - (self.head() + self.staged - tail)
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.shared.capacity()
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        Arc::strong_count(&self.shared) < 2
+    }
+
+    // Only the producer writes `head`, so a Relaxed load sees its own last store.
+    fn head(&self) -> u64 {
+        self.shared.head.0.load(Ordering::Relaxed)
     }
 
     fn emit_tile(&self, src: [*const u8; N], src_offset: u64, ring_offset: u64) {

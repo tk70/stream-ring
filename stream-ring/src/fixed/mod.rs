@@ -1,26 +1,55 @@
-mod raw;
+mod raw_consumer;
+mod raw_producer;
+mod shared;
 
+use core::array;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
+use core::slice;
+use std::sync::Arc;
+
+const fn elem_bytes<T, const N: usize>() -> u64 {
+    assert!(N > 0);
+    let size = size_of::<T>() as u64;
+    assert!(size.is_power_of_two() && size <= shared::LINE_BYTES);
+    size
+}
+
+pub struct StreamRing<T: Copy, const N: usize>(PhantomData<T>);
+
+impl<T: Copy, const N: usize> StreamRing<T, N> {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(capacity: usize) -> (Producer<T, N>, Consumer<T, N>) {
+        let bytes = (capacity as u64)
+            .checked_mul(Producer::<T, N>::ELEM_BYTES)
+            .expect("capacity overflow");
+        let shared = Arc::new(shared::Shared::new(bytes));
+        let producer = Producer {
+            raw: raw_producer::Producer::new(shared.clone()),
+            _t: PhantomData,
+        };
+        let consumer = Consumer {
+            raw: raw_consumer::Consumer::new(shared),
+            _t: PhantomData,
+        };
+        (producer, consumer)
+    }
+}
 
 pub struct Producer<T: Copy, const N: usize> {
-    raw: raw::Producer<N>,
+    raw: raw_producer::Producer<N>,
     _t: PhantomData<T>,
 }
 
 impl<T: Copy, const N: usize> Producer<T, N> {
-    const ELEM_BYTES: u64 = {
-        assert!(N > 0);
-        let size = size_of::<T>() as u64;
-        assert!(size.is_power_of_two() && size <= raw::LINE_BYTES);
-        size
-    };
+    const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
-    pub fn push(&mut self, input: &[&[T]; N]) -> bool {
-        let len = input[0].len();
-        assert!(
-            input.iter().all(|s| s.len() == len),
-            "channels must have equal lengths"
-        );
+    pub fn push(&mut self, value: [T; N]) -> bool {
+        self.push_entire_slice(&value.each_ref().map(slice::from_ref))
+    }
+
+    pub fn push_entire_slice(&mut self, input: &[&[T]; N]) -> bool {
+        let len = channel_len(input.map(|s| s.len()));
         unsafe {
             self.raw.push(
                 input.map(|s| s.as_ptr().cast()),
@@ -29,7 +58,177 @@ impl<T: Copy, const N: usize> Producer<T, N> {
         }
     }
 
+    pub fn push_partial_slice(&mut self, input: &[&[T]; N]) -> usize {
+        let count = channel_len(input.map(|s| s.len())).min(self.slots());
+        let pushed = self.push_entire_slice(&input.map(|s| &s[..count]));
+        debug_assert!(pushed);
+        count
+    }
+
     pub fn flush(&mut self) {
         self.raw.flush()
     }
+
+    pub fn slots(&self) -> usize {
+        (self.raw.free() / Self::ELEM_BYTES) as usize
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.slots() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        (self.raw.capacity() / Self::ELEM_BYTES) as usize
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.raw.is_abandoned()
+    }
+}
+
+pub struct Consumer<T: Copy, const N: usize> {
+    raw: raw_consumer::Consumer<N>,
+    _t: PhantomData<T>,
+}
+
+impl<T: Copy, const N: usize> Consumer<T, N> {
+    const ELEM_BYTES: u64 = elem_bytes::<T, N>();
+
+    pub fn pop(&mut self) -> Option<[T; N]> {
+        let value = self.peek()?;
+        self.release(1);
+        Some(value)
+    }
+
+    pub fn peek(&self) -> Option<[T; N]> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(array::from_fn(|channel| self.slices(channel, 1).0[0]))
+    }
+
+    pub fn pop_entire_slice(&mut self, output: &mut [&mut [T]; N]) -> bool {
+        let len = channel_len(output.each_ref().map(|s| s.len()));
+        if len > self.slots() {
+            return false;
+        }
+        self.pop_into(output, len);
+        true
+    }
+
+    pub fn pop_partial_slice(&mut self, output: &mut [&mut [T]; N]) -> usize {
+        let count = channel_len(output.each_ref().map(|s| s.len())).min(self.slots());
+        self.pop_into(output, count);
+        count
+    }
+
+    pub fn read_chunk(&mut self, n: usize) -> Option<ReadChunk<'_, T, N>> {
+        if n > self.slots() {
+            return None;
+        }
+        Some(ReadChunk {
+            consumer: self,
+            len: n,
+        })
+    }
+
+    pub fn slots(&self) -> usize {
+        (self.raw.available() / Self::ELEM_BYTES) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots() == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        (self.raw.capacity() / Self::ELEM_BYTES) as usize
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.raw.is_abandoned()
+    }
+
+    fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
+        for (channel, out) in output.iter_mut().enumerate() {
+            let (first, second) = self.slices(channel, count);
+            out[..first.len()].copy_from_slice(first);
+            out[first.len()..count].copy_from_slice(second);
+        }
+        self.release(count);
+    }
+
+    fn slices(&self, channel: usize, count: usize) -> (&[T], &[T]) {
+        let bytes = count as u64 * Self::ELEM_BYTES;
+        let (first, second) = self.raw.slices(channel, bytes);
+        (elements(first), elements(second))
+    }
+
+    fn raw_channel(&self, channel: usize, len: usize) -> RawChannel<'_, T> {
+        RawChannel {
+            ring: self.raw.ring(channel).cast(),
+            mask: (self.raw.mask() / Self::ELEM_BYTES) as usize,
+            start: (self.raw.start() / Self::ELEM_BYTES) as usize,
+            len,
+            _chunk: PhantomData,
+        }
+    }
+
+    fn release(&mut self, count: usize) {
+        self.raw.release(count as u64 * Self::ELEM_BYTES);
+    }
+}
+
+pub struct ReadChunk<'a, T: Copy, const N: usize> {
+    consumer: &'a mut Consumer<T, N>,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
+    pub fn as_slices(&self, channel: usize) -> (&[T], &[T]) {
+        self.consumer.slices(channel, self.len)
+    }
+
+    pub fn as_raw(&self, channel: usize) -> RawChannel<'_, T> {
+        self.consumer.raw_channel(channel, self.len)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn commit(self, n: usize) {
+        assert!(n <= self.len, "cannot commit more than the chunk holds");
+        self.consumer.release(n);
+    }
+
+    pub fn commit_all(self) {
+        self.consumer.release(self.len);
+    }
+}
+
+// Element `i` of the chunk is at `ring[(start + i) & mask]`, for `i < len`.
+pub struct RawChannel<'a, T> {
+    pub ring: *const T,
+    pub mask: usize,
+    pub start: usize,
+    pub len: usize,
+    _chunk: PhantomData<&'a [T]>,
+}
+
+fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
+    let len = lens[0];
+    assert!(
+        lens.iter().all(|&l| l == len),
+        "channels must have equal lengths"
+    );
+    len
+}
+
+// Only for ring bytes the producer published: whole, aligned elements.
+fn elements<T>(bytes: &[MaybeUninit<u8>]) -> &[T] {
+    unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
 }

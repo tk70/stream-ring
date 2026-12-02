@@ -1,0 +1,71 @@
+use core::mem::MaybeUninit;
+use core::slice;
+use core::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use super::shared::Shared;
+
+pub(crate) struct Consumer<const N: usize> {
+    shared: Arc<Shared<N>>,
+}
+
+impl<const N: usize> Consumer<N> {
+    pub(crate) fn new(shared: Arc<Shared<N>>) -> Self {
+        Self { shared }
+    }
+
+    /// Bytes published and not yet released.
+    pub(crate) fn available(&self) -> u64 {
+        self.shared.head.0.load(Ordering::Acquire) - self.tail()
+    }
+
+    /// The oldest `len` bytes of `channel`, split where the ring wraps.
+    pub(crate) fn slices(
+        &self,
+        channel: usize,
+        len: u64,
+    ) -> (&[MaybeUninit<u8>], &[MaybeUninit<u8>]) {
+        debug_assert!(len <= self.available());
+        let ring = self.ring(channel).cast::<MaybeUninit<u8>>();
+        let start = self.start();
+        let first = len.min(self.capacity() - start);
+        unsafe {
+            (
+                slice::from_raw_parts(ring.add(start as usize), first as usize),
+                slice::from_raw_parts(ring, (len - first) as usize),
+            )
+        }
+    }
+
+    pub(crate) fn ring(&self, channel: usize) -> *const u8 {
+        self.shared.rings[channel].as_ptr().cast()
+    }
+
+    /// Ring offset of the oldest byte.
+    pub(crate) fn start(&self) -> u64 {
+        self.tail() & self.shared.mask
+    }
+
+    pub(crate) fn mask(&self) -> u64 {
+        self.shared.mask
+    }
+
+    pub(crate) fn capacity(&self) -> u64 {
+        self.shared.capacity()
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        Arc::strong_count(&self.shared) < 2
+    }
+
+    pub(crate) fn release(&mut self, len: u64) {
+        debug_assert!(len <= self.available());
+        let tail = self.tail() + len;
+        self.shared.tail.0.store(tail, Ordering::Release);
+    }
+
+    // Only the consumer writes `tail`, so a Relaxed load sees its own last store.
+    fn tail(&self) -> u64 {
+        self.shared.tail.0.load(Ordering::Relaxed)
+    }
+}
