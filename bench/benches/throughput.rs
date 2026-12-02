@@ -1,9 +1,8 @@
 use std::array;
-use std::hint::{self, black_box};
+use std::hint;
 use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
-
 use stream_ring::fixed::{Consumer, Producer, StreamRing};
 
 const CAPACITY: usize = 1 << 14;
@@ -13,18 +12,21 @@ const ROUNDS: usize = 10;
 
 fn main() {
     let data = fixture();
+    let sum = checksum(&data);
     let each = |p| push_each(p, &data);
     let slices = |p| push_slices(p, &data);
+    let pop = |c| pop_each(c, sum);
+    let chunks = |c| read_chunks(c, sum);
 
     let mut push_pop = Vec::new();
     let mut push_read_chunk = Vec::new();
     let mut slice_pop = Vec::new();
     let mut slice_read_chunk = Vec::new();
     for _ in 0..ROUNDS {
-        push_pop.push(round(each, pop_each));
-        push_read_chunk.push(round(each, read_chunks));
-        slice_pop.push(round(slices, pop_each));
-        slice_read_chunk.push(round(slices, read_chunks));
+        push_pop.push(round(each, pop));
+        push_read_chunk.push(round(each, chunks));
+        slice_pop.push(round(slices, pop));
+        slice_read_chunk.push(round(slices, chunks));
     }
 
     report("push / pop", push_pop);
@@ -48,6 +50,10 @@ fn fixture() -> [Vec<u32>; 2] {
     })
 }
 
+fn checksum(data: &[Vec<u32>; 2]) -> u32 {
+    data.iter().flatten().fold(0, |sum, &v| sum.wrapping_add(v))
+}
+
 fn push_each(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
     for (&a, &b) in data[0].iter().zip(&data[1]) {
         while !producer.push([a, b]) {
@@ -66,7 +72,7 @@ fn push_slices(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
     producer.flush();
 }
 
-fn pop_each(mut consumer: Consumer<u32, 2>) {
+fn pop_each(mut consumer: Consumer<u32, 2>, expected: u32) {
     let mut sum = 0u32;
     let mut received = 0;
     while received < COUNT {
@@ -78,10 +84,10 @@ fn pop_each(mut consumer: Consumer<u32, 2>) {
             None => hint::spin_loop(),
         }
     }
-    black_box(sum);
+    assert_eq!(sum, expected);
 }
 
-fn read_chunks(mut consumer: Consumer<u32, 2>) {
+fn read_chunks(mut consumer: Consumer<u32, 2>, expected: u32) {
     let mut sum = 0u32;
     let mut received = 0;
     while received < COUNT {
@@ -101,7 +107,7 @@ fn read_chunks(mut consumer: Consumer<u32, 2>) {
         received += chunk.len();
         chunk.commit_all();
     }
-    black_box(sum);
+    assert_eq!(sum, expected);
 }
 
 fn report(name: &str, seconds: Vec<f64>) {
