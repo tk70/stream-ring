@@ -5,34 +5,41 @@ use std::thread;
 use std::time::Instant;
 use stream_ring::fixed::{Consumer, Producer, StreamRing};
 
-const CAPACITY: usize = 1 << 14;
+const RING_BYTES: usize = 1 << 16;
 const COUNT: usize = 1 << 24;
-const SLICE: usize = 1024;
 const ROUNDS: usize = 10;
 
+#[rustfmt::skip]
 fn main() {
     let data = fixture();
-    let sum = checksum(&data);
-    let each = |p| push_each(p, &data);
-    let slices = |p| push_slices(p, &data);
-    let pop = |c| pop_each(c, sum);
-    let chunks = |c| read_chunks(c, sum);
+    let words = Stream::new(data.each_ref().map(Vec::as_slice));
+    let words_6 = Stream::new(data.each_ref().map(|c| c.as_chunks::<6>().0));
+    let words_14 = Stream::new(data.each_ref().map(|c| c.as_chunks::<14>().0));
 
-    let mut push_pop = Vec::new();
-    let mut push_read_chunk = Vec::new();
-    let mut slice_pop = Vec::new();
-    let mut slice_read_chunk = Vec::new();
+    let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
-        push_pop.push(round(each, pop));
-        push_read_chunk.push(round(each, chunks));
-        slice_pop.push(round(slices, pop));
-        slice_read_chunk.push(round(slices, chunks));
-    }
+        bench.run("push / pop", words, push_each, pop_each);
+        bench.run("push / read_chunk", words, push_each, read_chunks);
+        bench.run("push_slice 4096 B / pop", words, push_slices::<_, 1024>, pop_each);
 
-    report("push / pop", push_pop);
-    report("push / read_chunk", push_read_chunk);
-    report("push_entire_slice / pop", slice_pop);
-    report("push_entire_slice / read_chunk", slice_read_chunk);
+        bench.run("push_slice 56 B / read_chunk", words, push_slices::<_, 14>, read_chunks);
+        bench.run("push_slice 64 B / read_chunk", words, push_slices::<_, 16>, read_chunks);
+        bench.run("push_slice 72 B / read_chunk", words, push_slices::<_, 18>, read_chunks);
+        bench.run("push_slice 128 B / read_chunk", words, push_slices::<_, 32>, read_chunks);
+        bench.run("push_slice 4096 B / read_chunk", words, push_slices::<_, 1024>, read_chunks);
+
+        bench.run("push_slice 56 B / pop_slice 56 B", words, push_slices::<_, 14>, pop_slices::<_, 14>);
+        bench.run("push_slice 64 B / pop_slice 64 B", words, push_slices::<_, 16>, pop_slices::<_, 16>);
+        bench.run("push_slice 72 B / pop_slice 72 B", words, push_slices::<_, 18>, pop_slices::<_, 18>);
+        bench.run("push_slice 128 B / pop_slice 128 B", words, push_slices::<_, 32>, pop_slices::<_, 32>);
+        bench.run("push_slice 136 B / pop_slice 136 B", words, push_slices::<_, 34>, pop_slices::<_, 34>);
+        bench.run("push_slice 4096 B / pop_slice 4096 B", words, push_slices::<_, 1024>, pop_slices::<_, 1024>);
+
+        bench.run("push 4 B / pop_slice", words, push_each, pop_slices::<_, 256>);
+        bench.run("push 24 B / pop_slice", words_6, push_each, pop_slices::<_, 256>);
+        bench.run("push 56 B / pop_slice", words_14, push_each, pop_slices::<_, 256>);
+    }
+    bench.report();
 }
 
 // xorshift32
@@ -50,12 +57,52 @@ fn fixture() -> [Vec<u32>; 2] {
     })
 }
 
-fn checksum(data: &[Vec<u32>; 2]) -> u32 {
-    data.iter().flatten().fold(0, |sum, &v| sum.wrapping_add(v))
+trait Element: Copy + Default + Send + Sync {
+    fn checksum(&self) -> u32;
 }
 
-fn push_each(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
-    for (&a, &b) in data[0].iter().zip(&data[1]) {
+impl Element for u32 {
+    fn checksum(&self) -> u32 {
+        *self
+    }
+}
+
+impl<const K: usize> Element for [u32; K]
+where
+    Self: Default,
+{
+    fn checksum(&self) -> u32 {
+        self.iter().fold(0, |sum, &w| sum.wrapping_add(w))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stream<'a, T> {
+    channels: [&'a [T]; 2],
+    sum: u32,
+}
+
+impl<'a, T: Element> Stream<'a, T> {
+    fn new(channels: [&'a [T]; 2]) -> Self {
+        let sum = channels
+            .into_iter()
+            .flatten()
+            .fold(0, |sum: u32, v| sum.wrapping_add(v.checksum()));
+        Self { channels, sum }
+    }
+
+    fn len(&self) -> usize {
+        self.channels[0].len()
+    }
+
+    fn bytes(&self) -> usize {
+        2 * size_of_val(self.channels[0])
+    }
+}
+
+fn push_each<T: Element>(mut producer: Producer<T, 2>, stream: Stream<T>) {
+    let [a, b] = stream.channels;
+    for (&a, &b) in a.iter().zip(b) {
         while !producer.push([a, b]) {
             hint::spin_loop();
         }
@@ -63,8 +110,9 @@ fn push_each(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
     producer.flush();
 }
 
-fn push_slices(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
-    for (a, b) in data[0].chunks(SLICE).zip(data[1].chunks(SLICE)) {
+fn push_slices<T: Element, const LEN: usize>(mut producer: Producer<T, 2>, stream: Stream<T>) {
+    let [a, b] = stream.channels;
+    for (a, b) in a.chunks(LEN).zip(b.chunks(LEN)) {
         while !producer.push_entire_slice(&[a, b]) {
             hint::spin_loop();
         }
@@ -72,25 +120,45 @@ fn push_slices(mut producer: Producer<u32, 2>, data: &[Vec<u32>; 2]) {
     producer.flush();
 }
 
-fn pop_each(mut consumer: Consumer<u32, 2>, expected: u32) {
+fn pop_each<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
     let mut sum = 0u32;
     let mut received = 0;
-    while received < COUNT {
+    while received < stream.len() {
         match consumer.pop() {
             Some([a, b]) => {
-                sum = sum.wrapping_add(a).wrapping_add(b);
+                sum = sum.wrapping_add(a.checksum()).wrapping_add(b.checksum());
                 received += 1;
             }
             None => hint::spin_loop(),
         }
     }
-    assert_eq!(sum, expected);
+    assert_eq!(sum, stream.sum);
 }
 
-fn read_chunks(mut consumer: Consumer<u32, 2>, expected: u32) {
+fn pop_slices<T: Element, const LEN: usize>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
+    let (mut a, mut b) = ([T::default(); LEN], [T::default(); LEN]);
     let mut sum = 0u32;
     let mut received = 0;
-    while received < COUNT {
+    while received < stream.len() {
+        let count = consumer.pop_partial_slice(&mut [&mut a, &mut b]);
+        if count == 0 {
+            hint::spin_loop();
+            continue;
+        }
+        for slice in [&a[..count], &b[..count]] {
+            for v in slice {
+                sum = sum.wrapping_add(v.checksum());
+            }
+        }
+        received += count;
+    }
+    assert_eq!(sum, stream.sum);
+}
+
+fn read_chunks<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
+    let mut sum = 0u32;
+    let mut received = 0;
+    while received < stream.len() {
         let chunk = consumer.read_chunk(consumer.slots()).unwrap();
         if chunk.is_empty() {
             hint::spin_loop();
@@ -99,44 +167,65 @@ fn read_chunks(mut consumer: Consumer<u32, 2>, expected: u32) {
         for channel in 0..2 {
             let (first, second) = chunk.as_slices(channel);
             for slice in [first, second] {
-                for &v in slice {
-                    sum = sum.wrapping_add(v);
+                for v in slice {
+                    sum = sum.wrapping_add(v.checksum());
                 }
             }
         }
         received += chunk.len();
         chunk.commit_all();
     }
-    assert_eq!(sum, expected);
+    assert_eq!(sum, stream.sum);
 }
 
-fn report(name: &str, seconds: Vec<f64>) {
-    let gb = (COUNT * 2 * size_of::<u32>()) as f64 / 1e9;
-    let mut rates: Vec<f64> = seconds.iter().map(|s| gb / s).collect();
-    rates.sort_by(f64::total_cmp);
-    let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
-    println!("{name:<32} {median:>6.2} GB/s (best {best:.2})");
+// GB/s of every round, by benchmark, in the order they first ran.
+#[derive(Default)]
+struct Benchmarks(Vec<(&'static str, Vec<f64>)>);
+
+impl Benchmarks {
+    fn run<'a, T: Element>(
+        &mut self,
+        name: &'static str,
+        stream: Stream<'a, T>,
+        produce: impl FnOnce(Producer<T, 2>, Stream<'a, T>) + Send,
+        consume: impl FnOnce(Consumer<T, 2>, Stream<'a, T>) + Send,
+    ) {
+        let rate = stream.bytes() as f64 / 1e9 / round(stream, produce, consume);
+        match self.0.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, rates)) => rates.push(rate),
+            None => self.0.push((name, vec![rate])),
+        }
+    }
+
+    fn report(mut self) {
+        for (name, rates) in &mut self.0 {
+            rates.sort_by(f64::total_cmp);
+            let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
+            println!("{name:<38} {median:>6.2} GB/s (best {best:.2})");
+        }
+    }
 }
 
 // Seconds from the producer's first push to the consumer's last read.
-fn round(
-    produce: impl FnOnce(Producer<u32, 2>) + Send,
-    consume: impl FnOnce(Consumer<u32, 2>) + Send,
+fn round<'a, T: Element>(
+    stream: Stream<'a, T>,
+    produce: impl FnOnce(Producer<T, 2>, Stream<'a, T>) + Send,
+    consume: impl FnOnce(Consumer<T, 2>, Stream<'a, T>) + Send,
 ) -> f64 {
-    let (producer, consumer) = StreamRing::new(CAPACITY);
+    let (producer, consumer) = StreamRing::new(RING_BYTES / size_of::<T>());
     let start = &Barrier::new(2);
     thread::scope(|s| {
         let producer = s.spawn(move || {
             performance_cores();
             start.wait();
             let begin = Instant::now();
-            produce(producer);
+            produce(producer, stream);
             begin
         });
         let consumer = s.spawn(move || {
             performance_cores();
             start.wait();
-            consume(consumer);
+            consume(consumer, stream);
             Instant::now()
         });
         let begin = producer.join().unwrap();
