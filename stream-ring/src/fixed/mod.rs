@@ -50,19 +50,17 @@ impl<T: Copy, const N: usize> Producer<T, N> {
 
     pub fn push_entire_slice(&mut self, input: &[&[T]; N]) -> bool {
         let len = channel_len(input.map(|s| s.len()));
-        unsafe {
-            self.raw.push(
-                input.map(|s| s.as_ptr().cast()),
-                len as u64 * Self::ELEM_BYTES,
-            )
-        }
+        unsafe { self.raw.push(input, len) }
     }
 
     pub fn push_partial_slice(&mut self, input: &[&[T]; N]) -> usize {
-        let count = channel_len(input.map(|s| s.len())).min(self.slots());
-        let pushed = self.push_entire_slice(&input.map(|s| &s[..count]));
-        debug_assert!(pushed);
-        count
+        // At least one element, so when nothing fits the push fails and flushes.
+        let count = channel_len(input.map(|s| s.len())).min(self.slots().max(1));
+        if self.push_entire_slice(&input.map(|s| &s[..count])) {
+            count
+        } else {
+            0
+        }
     }
 
     pub fn flush(&mut self) {
@@ -168,22 +166,6 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         unsafe { value.assume_init() }
     }
 
-    fn slices(&self, channel: usize, count: usize) -> (&[T], &[T]) {
-        let bytes = count as u64 * Self::ELEM_BYTES;
-        let (first, second) = self.raw.slices(channel, bytes);
-        (elements(first), elements(second))
-    }
-
-    fn raw_channel(&self, channel: usize, len: usize) -> RawChannel<'_, T> {
-        RawChannel {
-            ring: self.raw.ring(channel).cast(),
-            mask: (self.raw.mask() / Self::ELEM_BYTES) as usize,
-            start: (self.raw.start() / Self::ELEM_BYTES) as usize,
-            len,
-            _chunk: PhantomData,
-        }
-    }
-
     fn release(&mut self, count: usize) {
         self.raw.release(count as u64 * Self::ELEM_BYTES);
     }
@@ -197,12 +179,21 @@ pub struct ReadChunk<'a, T: Copy, const N: usize> {
 impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
     pub fn as_slices(&self, channel: usize) -> (&[T], &[T]) {
         const { assert!(size_of::<T>().is_power_of_two()) };
-        self.consumer.slices(channel, self.len)
+        let bytes = self.len as u64 * Consumer::<T, N>::ELEM_BYTES;
+        let (first, second) = self.consumer.raw.slices(channel, bytes);
+        (elements(first), elements(second))
     }
 
     pub fn as_raw(&self, channel: usize) -> RawChannel<'_, T> {
         const { assert!(size_of::<T>().is_power_of_two()) };
-        self.consumer.raw_channel(channel, self.len)
+        let raw = &self.consumer.raw;
+        RawChannel {
+            ring: raw.ring(channel).cast(),
+            mask: (raw.mask() / Consumer::<T, N>::ELEM_BYTES) as usize,
+            start: (raw.start() / Consumer::<T, N>::ELEM_BYTES) as usize,
+            len: self.len,
+            _chunk: PhantomData,
+        }
     }
 
     pub fn len(&self) -> usize {

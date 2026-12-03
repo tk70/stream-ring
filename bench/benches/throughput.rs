@@ -20,20 +20,34 @@ fn main() {
     for _ in 0..ROUNDS {
         bench.run("push / pop", words, push_each, pop_each);
         bench.run("push / read_chunk", words, push_each, read_chunks);
-        bench.run("push_slice 4096 B / pop", words, push_slices::<_, 1024>, pop_each);
+        bench.run("push_slice 2048 B / pop", words, push_slices::<_, 512>, pop_each);
 
+        bench.relative_start();
         bench.run("push_slice 56 B / read_chunk", words, push_slices::<_, 14>, read_chunks);
-        bench.run("push_slice 64 B / read_chunk", words, push_slices::<_, 16>, read_chunks);
         bench.run("push_slice 72 B / read_chunk", words, push_slices::<_, 18>, read_chunks);
+        bench.run("push_slice 64 B / read_chunk", words, push_slices::<_, 16>, read_chunks);
+        bench.relative_end();
+        
+        bench.relative_start();
         bench.run("push_slice 128 B / read_chunk", words, push_slices::<_, 32>, read_chunks);
-        bench.run("push_slice 4096 B / read_chunk", words, push_slices::<_, 1024>, read_chunks);
-
+        bench.run("push_slice 512 B / read_chunk", words, push_slices::<_, 128>, read_chunks);
+        bench.run("push_slice 2048 B / read_chunk", words, push_slices::<_, 512>, read_chunks);
+        bench.run("push_slice 8192 B / read_chunk", words, push_slices::<_, 2048>, read_chunks);
+        bench.relative_end();
+        
+        bench.relative_start();
         bench.run("push_slice 56 B / pop_slice 56 B", words, push_slices::<_, 14>, pop_slices::<_, 14>);
         bench.run("push_slice 64 B / pop_slice 64 B", words, push_slices::<_, 16>, pop_slices::<_, 16>);
         bench.run("push_slice 72 B / pop_slice 72 B", words, push_slices::<_, 18>, pop_slices::<_, 18>);
+        bench.relative_end();
+
+        bench.relative_start();
         bench.run("push_slice 128 B / pop_slice 128 B", words, push_slices::<_, 32>, pop_slices::<_, 32>);
-        bench.run("push_slice 136 B / pop_slice 136 B", words, push_slices::<_, 34>, pop_slices::<_, 34>);
-        bench.run("push_slice 4096 B / pop_slice 4096 B", words, push_slices::<_, 1024>, pop_slices::<_, 1024>);
+        bench.run("push_slice 512 B / pop_slice 512 B", words, push_slices::<_, 128>, pop_slices::<_, 128>);
+        //bench.run("push_slice 136 B / pop_slice 136 B", words, push_slices::<_, 34>, pop_slices::<_, 34>);
+        bench.run("push_slice 2048 B / pop_slice 2048 B", words, push_slices::<_, 512>, pop_slices::<_, 512>);
+        bench.run("push_slice 8192 B / pop_slice 8192 B", words, push_slices::<_, 2048>, pop_slices::<_, 2048>);
+        bench.relative_end();
 
         bench.run("push 4 B / pop_slice", words, push_each, pop_slices::<_, 256>);
         bench.run("push 24 B / pop_slice", words_6, push_each, pop_slices::<_, 256>);
@@ -178,11 +192,31 @@ fn read_chunks<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
     assert_eq!(sum, stream.sum);
 }
 
-// GB/s of every round, by benchmark, in the order they first ran.
+enum Line {
+    // GB/s of every round
+    Bench(&'static str, Vec<f64>),
+    RelativeStart,
+    RelativeEnd,
+}
+
+// Lines in the order they first ran.
 #[derive(Default)]
-struct Benchmarks(Vec<(&'static str, Vec<f64>)>);
+struct Benchmarks {
+    lines: Vec<Line>,
+    // Markers wait for the next run and are kept only before a benchmark's first round, so later
+    // rounds don't add them again.
+    markers: Vec<Line>,
+}
 
 impl Benchmarks {
+    fn relative_start(&mut self) {
+        self.markers.push(Line::RelativeStart);
+    }
+
+    fn relative_end(&mut self) {
+        self.markers.push(Line::RelativeEnd);
+    }
+
     fn run<'a, T: Element>(
         &mut self,
         name: &'static str,
@@ -191,19 +225,60 @@ impl Benchmarks {
         consume: impl FnOnce(Consumer<T, 2>, Stream<'a, T>) + Send,
     ) {
         let rate = stream.bytes() as f64 / 1e9 / round(stream, produce, consume);
-        match self.0.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, rates)) => rates.push(rate),
-            None => self.0.push((name, vec![rate])),
+        let rates = self.lines.iter_mut().find_map(|line| match line {
+            Line::Bench(n, rates) if *n == name => Some(rates),
+            _ => None,
+        });
+        match rates {
+            Some(rates) => {
+                rates.push(rate);
+                self.markers.clear();
+            }
+            None => {
+                self.lines.append(&mut self.markers);
+                self.lines.push(Line::Bench(name, vec![rate]));
+            }
         }
     }
 
     fn report(mut self) {
-        for (name, rates) in &mut self.0 {
-            rates.sort_by(f64::total_cmp);
-            let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
-            println!("{name:<38} {median:>6.2} GB/s (best {best:.2})");
+        self.lines.append(&mut self.markers);
+        println!(
+            "{:<38} {:>6} {:>6} {:>7} {:>7}",
+            "GB/s", "median", "best", "block", "tp"
+        );
+        let mut relative = false;
+        let mut above = None; // block bytes and median of the line above
+        for line in &mut self.lines {
+            match line {
+                Line::RelativeStart => (relative, above) = (true, None),
+                Line::RelativeEnd => relative = false,
+                Line::Bench(name, rates) => {
+                    rates.sort_by(f64::total_cmp);
+                    let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
+                    print!("{name:<38} {median:>6.2} {best:>6.2}");
+                    if relative {
+                        let bytes = block_bytes(name);
+                        if let Some((above_bytes, above_median)) = above {
+                            let block = format!("×{:.2}", bytes / above_bytes);
+                            let tp = format!("×{:.2}", median / above_median);
+                            print!(" {block:>7} {tp:>7}");
+                        }
+                        above = Some((bytes, median));
+                    }
+                    println!();
+                }
+            }
         }
     }
+}
+
+// Read from the name: 64 in "push_slice 64 B / read_chunk".
+fn block_bytes(name: &str) -> f64 {
+    let (before, _) = name
+        .split_once(" B")
+        .expect("relative lines name their block size");
+    before.rsplit(' ').next().unwrap().parse().unwrap()
 }
 
 // Seconds from the producer's first push to the consumer's last read.

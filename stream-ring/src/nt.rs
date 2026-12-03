@@ -39,44 +39,64 @@ mod imp {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod imp {
-    use core::arch::asm;
+    use core::arch::x86_64::*;
+
+    use super::LINE_BYTES;
+
+    // `store_line` writes exactly 128 bytes.
+    const _: () = assert!(LINE_BYTES == 128);
 
     /// # Safety
-    /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, `dst` is aligned to 16.
+    /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, `dst` is aligned to
+    /// `LINE_BYTES`.
+    #[cfg(target_feature = "avx512f")]
     #[inline(always)]
     pub(crate) unsafe fn store_line(dst: *mut u8, src: *const u8) {
+        let (dst, src) = (dst.cast::<__m512i>(), src.cast::<__m512i>());
         unsafe {
-            asm!(
-                "movdqu xmm0, [{src}]",
-                "movdqu xmm1, [{src} + 16]",
-                "movdqu xmm2, [{src} + 32]",
-                "movdqu xmm3, [{src} + 48]",
-                "movntdq [{dst}], xmm0",
-                "movntdq [{dst} + 16], xmm1",
-                "movntdq [{dst} + 32], xmm2",
-                "movntdq [{dst} + 48], xmm3",
-                "movdqu xmm0, [{src} + 64]",
-                "movdqu xmm1, [{src} + 80]",
-                "movdqu xmm2, [{src} + 96]",
-                "movdqu xmm3, [{src} + 112]",
-                "movntdq [{dst} + 64], xmm0",
-                "movntdq [{dst} + 80], xmm1",
-                "movntdq [{dst} + 96], xmm2",
-                "movntdq [{dst} + 112], xmm3",
-                src = in(reg) src,
-                dst = in(reg) dst,
-                out("xmm0") _,
-                out("xmm1") _,
-                out("xmm2") _,
-                out("xmm3") _,
-                options(nostack, preserves_flags),
-            );
+            _mm512_stream_si512(dst, _mm512_loadu_si512(src));
+            _mm512_stream_si512(dst.add(1), _mm512_loadu_si512(src.add(1)));
+        }
+    }
+
+    /// # Safety
+    /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, `dst` is aligned to
+    /// `LINE_BYTES`.
+    // The 256-bit stream store needs only AVX, which AVX2 implies.
+    #[cfg(all(target_feature = "avx", not(target_feature = "avx512f")))]
+    #[inline(always)]
+    pub(crate) unsafe fn store_line(dst: *mut u8, src: *const u8) {
+        let (dst, src) = (dst.cast::<__m256i>(), src.cast::<__m256i>());
+        unsafe {
+            _mm256_stream_si256(dst, _mm256_loadu_si256(src));
+            _mm256_stream_si256(dst.add(1), _mm256_loadu_si256(src.add(1)));
+            _mm256_stream_si256(dst.add(2), _mm256_loadu_si256(src.add(2)));
+            _mm256_stream_si256(dst.add(3), _mm256_loadu_si256(src.add(3)));
+        }
+    }
+
+    /// # Safety
+    /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, `dst` is aligned to
+    /// `LINE_BYTES`.
+    #[cfg(not(target_feature = "avx"))]
+    #[inline(always)]
+    pub(crate) unsafe fn store_line(dst: *mut u8, src: *const u8) {
+        let (dst, src) = (dst.cast::<__m128i>(), src.cast::<__m128i>());
+        unsafe {
+            _mm_stream_si128(dst, _mm_loadu_si128(src));
+            _mm_stream_si128(dst.add(1), _mm_loadu_si128(src.add(1)));
+            _mm_stream_si128(dst.add(2), _mm_loadu_si128(src.add(2)));
+            _mm_stream_si128(dst.add(3), _mm_loadu_si128(src.add(3)));
+            _mm_stream_si128(dst.add(4), _mm_loadu_si128(src.add(4)));
+            _mm_stream_si128(dst.add(5), _mm_loadu_si128(src.add(5)));
+            _mm_stream_si128(dst.add(6), _mm_loadu_si128(src.add(6)));
+            _mm_stream_si128(dst.add(7), _mm_loadu_si128(src.add(7)));
         }
     }
 
     #[inline(always)]
     pub(crate) fn fence() {
-        unsafe { asm!("sfence", options(nostack, preserves_flags)) };
+        _mm_sfence();
     }
 }
 

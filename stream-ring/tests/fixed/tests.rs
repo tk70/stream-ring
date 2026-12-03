@@ -55,6 +55,23 @@ fn capacity() {
     }
     assert_eq!(StreamRing::<u8, 1>::new(1).0.capacity(), 128);
     assert_eq!(StreamRing::<[u64; 16], 1>::new(1).0.capacity(), 1);
+
+    // Odd sizes: the ring rounds bytes up, and holds the whole elements that fit.
+    assert_eq!(StreamRing::<[u8; 3], 1>::new(43).0.capacity(), 85);
+    assert_eq!(StreamRing::<[u8; 100], 1>::new(1).0.capacity(), 1);
+    assert_eq!(StreamRing::<[u8; 100], 1>::new(2).0.capacity(), 2);
+}
+
+#[test]
+#[should_panic(expected = "capacity overflow")]
+fn capacity_overflows_bytes() {
+    StreamRing::<u64, 1>::new(usize::MAX);
+}
+
+#[test]
+#[should_panic(expected = "capacity overflow")]
+fn capacity_overflows_power_of_two() {
+    StreamRing::<u8, 1>::new(usize::MAX);
 }
 
 #[test]

@@ -16,7 +16,9 @@ impl<const N: usize> Consumer<N> {
 
     /// Bytes published and not yet released.
     pub(crate) fn available(&self) -> u64 {
-        self.shared.head.0.load(Ordering::Acquire) - self.tail()
+        let head = self.shared.head.0.load(Ordering::Acquire);
+        let tail = self.shared.tail.0.load(Ordering::Relaxed); // Relaxed because only consumer writes this
+        head - tail
     }
 
     /// The oldest `len` bytes of `channel`, split where the ring wraps.
@@ -43,7 +45,8 @@ impl<const N: usize> Consumer<N> {
 
     /// Ring offset of the oldest byte.
     pub(crate) fn start(&self) -> u64 {
-        self.tail() & self.shared.mask
+        let tail = self.shared.tail.0.load(Ordering::Relaxed);
+        tail & self.shared.mask
     }
 
     pub(crate) fn mask(&self) -> u64 {
@@ -66,12 +69,7 @@ impl<const N: usize> Consumer<N> {
 
     pub(crate) fn release(&mut self, len: u64) {
         debug_assert!(len <= self.available());
-        let tail = self.tail() + len;
-        self.shared.tail.0.store(tail, Ordering::Release);
-    }
-
-    // Only the consumer writes `tail`, so a Relaxed load sees its own last store.
-    fn tail(&self) -> u64 {
-        self.shared.tail.0.load(Ordering::Relaxed)
+        let tail = self.shared.tail.0.load(Ordering::Relaxed); // Relaxed because only consumer writes this
+        self.shared.tail.0.store(tail + len, Ordering::Release);
     }
 }

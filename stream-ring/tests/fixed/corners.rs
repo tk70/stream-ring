@@ -1,3 +1,5 @@
+use std::{hint, thread};
+
 use stream_ring::fixed::StreamRing;
 
 #[test]
@@ -151,6 +153,18 @@ fn partial_push_completes_staged_line() {
 }
 
 #[test]
+fn partial_push_publishes_staged_elements_when_nothing_fits() {
+    // 10 elements take 120 bytes of the 128-byte ring, all of them staged.
+    let (mut producer, consumer) = StreamRing::<[u32; 3], 1>::new(10);
+    assert_eq!(producer.push_partial_slice(&[&[[0; 3]; 10]]), 10);
+    assert_eq!((producer.slots(), consumer.slots()), (0, 0));
+
+    // Nothing fits, so it publishes them as a failed push does.
+    assert_eq!(producer.push_partial_slice(&[&[[0; 3]]]), 0);
+    assert_eq!((producer.slots(), consumer.slots()), (0, 10));
+}
+
+#[test]
 fn push_larger_than_capacity() {
     let (mut producer, consumer) = StreamRing::<u32, 1>::new(32);
     assert!(producer.push([7]));
@@ -168,6 +182,28 @@ fn drop_flushes() {
     let mut output = [0; 3];
     assert!(consumer.pop_entire_slice(&mut [&mut output]));
     assert_eq!(output, [1, 2, 3]);
+}
+
+#[test]
+fn drain_after_abandoned() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(32);
+    let writer = thread::spawn(move || {
+        // Dropped with these still staged.
+        assert!(producer.push_entire_slice(&[&[1, 2, 3]]));
+    });
+
+    let mut output = Vec::new();
+    loop {
+        // Checked before popping: once abandoned, everything the producer pushed is published.
+        let abandoned = consumer.is_abandoned();
+        match consumer.pop() {
+            Some([value]) => output.push(value),
+            None if abandoned => break,
+            None => hint::spin_loop(),
+        }
+    }
+    assert_eq!(output, [1, 2, 3]);
+    writer.join().unwrap();
 }
 
 #[test]

@@ -2,21 +2,25 @@ use std::array;
 
 use stream_ring::fixed::{ReadChunk, StreamRing};
 
-const CAPACITY: usize = 64;
 const LINE: usize = 128;
 
 // Stream positions in bytes. A line becomes readable when it fills or on `flush`. After a
-// `flush`, the rest of that line is readable as soon as it is pushed. A failed push flushes.
+// `flush`, the rest of that line is readable as soon as it is pushed. A failed push flushes, and
+// so does a partial push that fits nothing.
 #[derive(Default)]
-struct Model<const K: usize> {
+struct Model<const K: usize, const CAPACITY: usize> {
     pushed: usize,
     published: usize,
     popped: usize,
 }
 
-impl<const K: usize> Model<K> {
+impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
     const SIZE: usize = size_of::<[u32; K]>();
-    const RING: usize = (CAPACITY * Self::SIZE).next_power_of_two();
+    const RING: usize = if CAPACITY * Self::SIZE > LINE {
+        (CAPACITY * Self::SIZE).next_power_of_two()
+    } else {
+        LINE
+    };
 
     fn free(&self) -> usize {
         (Self::RING - (self.pushed - self.popped)) / Self::SIZE
@@ -47,6 +51,11 @@ impl<const K: usize> Model<K> {
             self.published = self.published.max(self.pushed / LINE * LINE);
         }
         true
+    }
+
+    fn push_partial(&mut self, len: usize) -> usize {
+        let count = len.min(self.free().max(1));
+        if self.push(count) { count } else { 0 }
     }
 
     fn flush(&mut self) {
@@ -83,40 +92,78 @@ fn check_slices<const K: usize>(chunk: &ReadChunk<'_, [u32; K], 2>, expected: &[
     for (channel, expected) in expected.iter().enumerate() {
         let (first, second) = chunk.as_slices(channel);
         assert_eq!([first, second].concat(), *expected);
+
+        let raw = chunk.as_raw(channel);
+        let gathered: Vec<[u32; K]> = (0..raw.len)
+            .map(|i| unsafe { *raw.ring.add((raw.start + i) & raw.mask) })
+            .collect();
+        assert_eq!(gathered, *expected);
     }
 }
 
-// `as_slices` takes only power-of-two elements.
+// `as_slices` and `as_raw` take only power-of-two elements.
 fn skip_slices<const K: usize>(_: &ReadChunk<'_, [u32; K], 2>, _: &[Vec<[u32; K]>; 2]) {}
 
 #[test]
 fn model_4_bytes() {
-    model::<1>(check_slices);
+    model::<1, 64>(check_slices);
 }
 
 #[test]
 fn model_12_bytes() {
-    model::<3>(skip_slices);
+    model::<3, 64>(skip_slices);
 }
 
 #[test]
 fn model_24_bytes() {
-    model::<6>(skip_slices);
+    model::<6, 64>(skip_slices);
 }
 
 #[test]
 fn model_56_bytes() {
-    model::<14>(skip_slices);
+    model::<14, 64>(skip_slices);
 }
 
 #[test]
 fn model_124_bytes() {
-    model::<31>(skip_slices);
+    model::<31, 64>(skip_slices);
 }
 
-fn model<const K: usize>(check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec<[u32; K]>; 2])) {
+#[test]
+fn model_128_bytes() {
+    model::<32, 64>(check_slices);
+}
+
+#[test]
+fn model_4_bytes_one_line_ring() {
+    model::<1, 1>(check_slices);
+}
+
+#[test]
+fn model_12_bytes_one_line_ring() {
+    model::<3, 10>(skip_slices);
+}
+
+#[test]
+fn model_100_bytes_one_line_ring() {
+    model::<25, 1>(skip_slices);
+}
+
+#[test]
+fn model_124_bytes_two_line_ring() {
+    model::<31, 2>(skip_slices);
+}
+
+#[test]
+fn model_128_bytes_one_line_ring() {
+    model::<32, 1>(check_slices);
+}
+
+fn model<const K: usize, const CAPACITY: usize>(
+    check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec<[u32; K]>; 2]),
+) {
     let (mut producer, mut consumer) = StreamRing::<[u32; K], 2>::new(CAPACITY);
-    let mut model = Model::<K>::default();
+    let mut model = Model::<K, CAPACITY>::default();
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
 
     for _ in 0..100_000 {
@@ -135,9 +182,8 @@ fn model<const K: usize>(check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec
             // push partial slice of random count
             2 => {
                 let [a, b] = model.to_push(random.below(80));
-                let len = a.len().min(model.free());
-                assert_eq!(producer.push_partial_slice(&[&a, &b]), len);
-                model.push(len);
+                let pushed = model.push_partial(a.len());
+                assert_eq!(producer.push_partial_slice(&[&a, &b]), pushed);
             }
             // flush
             3 => {

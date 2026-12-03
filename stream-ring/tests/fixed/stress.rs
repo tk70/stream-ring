@@ -60,3 +60,50 @@ fn thread_slices() {
     }
     writer.join().unwrap();
 }
+
+// 12 bytes, so elements straddle lines and the ring end.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OddSizedType(u32, u32, u32);
+
+impl OddSizedType {
+    fn nth(n: u32) -> Self {
+        Self(3 * n, 3 * n + 1, 3 * n + 2)
+    }
+}
+
+// Pushes of 1 to 40 elements, some spanning several lines, and a flush after every 8th push,
+// which leaves a line partly visible.
+#[test]
+fn thread_odd_sized_elements() {
+    const COUNT: u32 = 300_000;
+    let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1>::new(40);
+
+    let writer = thread::spawn(move || {
+        let data: Vec<OddSizedType> = (0..COUNT).map(OddSizedType::nth).collect();
+        let (mut sent, mut pushes) = (0, 0);
+        while sent < data.len() {
+            let end = (sent + 1 + pushes % 40).min(data.len());
+            if producer.push_entire_slice(&[&data[sent..end]]) {
+                sent = end;
+                pushes += 1;
+                if pushes.is_multiple_of(8) {
+                    producer.flush();
+                }
+            } else {
+                hint::spin_loop();
+            }
+        }
+        producer.flush();
+    });
+
+    let mut output = [OddSizedType::default(); 9];
+    let mut received = 0;
+    while received < COUNT {
+        let n = consumer.pop_partial_slice(&mut [&mut output]);
+        for (i, value) in output[..n].iter().enumerate() {
+            assert_eq!(*value, OddSizedType::nth(received + i as u32));
+        }
+        received += n as u32;
+    }
+    writer.join().unwrap();
+}
