@@ -45,8 +45,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
     pub fn push(&mut self, value: [T; N]) -> bool {
-        // The size check folds at compile time.
-        if Self::ELEM_BYTES.is_power_of_two() {
+        if const { Self::ELEM_BYTES.is_power_of_two() } {
             // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
             unsafe { self.raw.push_single(value) }
         } else {

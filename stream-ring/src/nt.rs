@@ -96,7 +96,9 @@ mod imp {
 
     #[inline(always)]
     pub(crate) fn fence() {
-        _mm_sfence();
+        // SAFETY: SSE is part of the x86_64 baseline. The call still needs `unsafe`: only a
+        // `#[target_feature]` caller can make it safely, and `inline(always)` rules that out.
+        unsafe { _mm_sfence() };
     }
 }
 

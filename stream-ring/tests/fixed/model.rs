@@ -110,6 +110,16 @@ fn model_4_bytes() {
 }
 
 #[test]
+fn model_8_bytes() {
+    model::<2, 64>(check_slices);
+}
+
+#[test]
+fn model_16_bytes() {
+    model::<4, 64>(check_slices);
+}
+
+#[test]
 fn model_12_bytes() {
     model::<3, 64>(skip_slices);
 }
@@ -120,8 +130,18 @@ fn model_24_bytes() {
 }
 
 #[test]
+fn model_32_bytes() {
+    model::<8, 64>(check_slices);
+}
+
+#[test]
 fn model_56_bytes() {
     model::<14, 64>(skip_slices);
+}
+
+#[test]
+fn model_64_bytes() {
+    model::<16, 64>(check_slices);
 }
 
 #[test]
