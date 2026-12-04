@@ -44,7 +44,6 @@ fn main() {
         bench.relative_start();
         bench.run("push_slice 128 B / pop_slice 128 B", words, push_slices::<_, 32>, pop_slices::<_, 32>);
         bench.run("push_slice 512 B / pop_slice 512 B", words, push_slices::<_, 128>, pop_slices::<_, 128>);
-        //bench.run("push_slice 136 B / pop_slice 136 B", words, push_slices::<_, 34>, pop_slices::<_, 34>);
         bench.run("push_slice 2048 B / pop_slice 2048 B", words, push_slices::<_, 512>, pop_slices::<_, 512>);
         bench.run("push_slice 8192 B / pop_slice 8192 B", words, push_slices::<_, 2048>, pop_slices::<_, 2048>);
         bench.relative_end();

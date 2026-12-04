@@ -113,6 +113,39 @@ fn partial_visibility() {
     assert_eq!(output, input[..40]);
 }
 
+// `push` of a power-of-two element takes its own path, so this repeats `partial_visibility` with it.
+#[test]
+fn partial_visibility_single_push_po2() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
+
+    for i in 0..5 {
+        assert!(producer.push([i]));
+    }
+    assert_eq!(consumer.slots(), 0);
+    producer.flush();
+    assert_eq!(consumer.slots(), 5);
+
+    // The flushed line is partly visible, so each element is published as it is pushed, up to
+    // the line end.
+    for i in 5..32 {
+        assert!(producer.push([i]));
+        assert_eq!(consumer.slots(), i as usize + 1);
+    }
+
+    // Line aligned again, so the next elements are staged until they fill the line.
+    for i in 32..63 {
+        assert!(producer.push([i]));
+    }
+    assert_eq!(consumer.slots(), 32);
+    assert!(producer.push([63]));
+    assert_eq!(consumer.slots(), 64);
+    assert!(producer.is_full());
+
+    let mut output = [0; 64];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert!(output.iter().copied().eq(0..64));
+}
+
 #[test]
 fn flush_without_staged_elements() {
     let (mut producer, consumer) = StreamRing::<u32, 1>::new(64);
@@ -142,6 +175,40 @@ fn staged_elements_take_room() {
     consumer.read_chunk(20).unwrap().commit_all();
     assert!(producer.push_entire_slice(&[&[0; 32]]));
     assert_eq!((producer.slots(), consumer.slots()), (0, 12));
+}
+
+// `staged_elements_take_room` with `push`, whose power-of-two path checks the room on its own.
+#[test]
+fn single_push_into_full_ring_publishes_staged_elements_po2() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
+
+    for i in 0..32 {
+        assert!(producer.push([i]));
+    }
+    consumer.read_chunk(4).unwrap().commit_all();
+
+    // 32..64 fill the second line, which is published. 64..68 are staged for the ring start.
+    for i in 32..68 {
+        assert!(producer.push([i]));
+    }
+    assert_eq!((producer.slots(), consumer.slots()), (0, 60));
+
+    // No room: the push fails and publishes the staged elements.
+    assert!(!producer.push([68]));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 64));
+
+    let mut output = [0; 64];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert!(output.iter().copied().eq(4..68));
+
+    // That flush left the line partly visible, so these are published as they are pushed.
+    for i in 68..72 {
+        assert!(producer.push([i]));
+    }
+    assert_eq!(consumer.slots(), 4);
+    let mut output = [0; 4];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output, [68, 69, 70, 71]);
 }
 
 #[test]
