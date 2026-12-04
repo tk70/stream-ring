@@ -30,6 +30,7 @@ impl<const N: usize> Producer<N> {
         let tail = self.shared.tail.0.load(Ordering::Acquire);
 
         if byte_len > self.room(head, tail) {
+            core::hint::cold_path();
             // Let the consumer drain the staged bytes. A push that fits only without them would
             // otherwise fail until the user flushes.
             self.flush();
@@ -60,6 +61,7 @@ impl<const N: usize> Producer<N> {
         // The user might have used `flush` leaving the line partially visible. Finish it with plain stores.
         let partially_visible = head % LINE_BYTES;
         if partially_visible != 0 {
+            core::hint::cold_path();
             let count = (LINE_BYTES - partially_visible).min(byte_len);
             self.copy_to_ring(input, head, count);
             head += count;
@@ -92,6 +94,64 @@ impl<const N: usize> Producer<N> {
         }
 
         self.shared.head.0.store(head, Ordering::Release);
+    }
+
+    /// Optimized version for single element push, that is of power-of-2 size.
+    /// Such element never crosses line boundary allowing for simpler implementation.
+    ///
+    /// # SAFETY
+    /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`.
+    #[inline]
+    pub(crate) unsafe fn push_single<T: Copy>(&mut self, value: [T; N]) -> bool {
+        let size = size_of::<T>() as u64;
+        debug_assert!(size.is_power_of_two() && size <= LINE_BYTES);
+
+        let head = self.shared.head.0.load(Ordering::Relaxed); // Relaxed - only the producer writes it.
+        let tail = self.shared.tail.0.load(Ordering::Acquire);
+        debug_assert!((head + self.staged).is_multiple_of(size));
+
+        if size > self.room(head, tail) {
+            core::hint::cold_path();
+            self.flush();
+            return false;
+        }
+
+        // The user might have used `flush` leaving the line partially visible. Finish it with plain stores.
+        let partially_visible = head % LINE_BYTES;
+        if partially_visible != 0 {
+            core::hint::cold_path();
+            debug_assert!(self.staged == 0);
+            for (channel, v) in value.into_iter().enumerate() {
+                unsafe { self.ring_at(channel, head).cast::<T>().write(v) };
+            }
+            // Plain stores only, so the Release store orders them without a fence.
+            self.shared.head.0.store(head + size, Ordering::Release);
+            return true;
+        }
+
+        // Stage. Read `staged` once: the compiler can't tell the writes leave it unchanged.
+        let at = self.staged as usize;
+        for (line, v) in self.staging.iter_mut().zip(value) {
+            unsafe { line.0.as_mut_ptr().add(at).cast::<T>().write(v) };
+        }
+
+        self.staged += size;
+        if self.staged < LINE_BYTES {
+            // Nothing becomes visible, so no fence and no `head` store.
+            return true;
+        }
+
+        // The line is full. Emit it with non-temporal stores, which need the fence.
+        self.emit_line(self.staged_lines(), 0, head);
+        self.staged = 0;
+
+        nt::fence();
+        self.shared
+            .head
+            .0
+            .store(head + LINE_BYTES, Ordering::Release);
+
+        true
     }
 
     // Out of line: `push` calls it and has to stay small.

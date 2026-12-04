@@ -45,7 +45,13 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
     pub fn push(&mut self, value: [T; N]) -> bool {
-        self.push_entire_slice(&value.each_ref().map(slice::from_ref))
+        // The size check folds at compile time.
+        if Self::ELEM_BYTES.is_power_of_two() {
+            // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
+            unsafe { self.raw.push_single(value) }
+        } else {
+            self.push_entire_slice(&value.each_ref().map(slice::from_ref))
+        }
     }
 
     pub fn push_entire_slice(&mut self, input: &[&[T]; N]) -> bool {
