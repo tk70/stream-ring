@@ -7,7 +7,7 @@ use stream_ring::fixed;
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
-const SLICE_WORDS: usize = 32; // 1 KiB slices
+const SLICE_WORDS: usize = 64; // 2 KiB slices
 const WARM_UP: Duration = Duration::from_millis(10);
 
 #[rustfmt::skip]
@@ -51,24 +51,27 @@ struct Line {
     name: String,
     before_us: Vec<f64>,
     after_us: Vec<f64>,
+    stream_us: Vec<f64>,
 }
 
 impl Benchmarks {
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
-        let (before, after, set) = read_around_stream::<R>(bytes, r);
+        let (before, after, streaming, set) = read_around_stream::<R>(bytes, r);
         let name = format!("{mib} MiB, {} blocks / {}", set.blocks, R::NAME);
         self.working_sets.push(set);
-        let (before_us, after_us) = (before * 1e6, after * 1e6);
+        let (before_us, after_us, stream_us) = (before * 1e6, after * 1e6, streaming * 1e6);
         match self.lines.iter_mut().find(|line| line.name == name) {
             Some(line) => {
                 line.before_us.push(before_us);
                 line.after_us.push(after_us);
+                line.stream_us.push(stream_us);
             }
             None => self.lines.push(Line {
                 name,
                 before_us: vec![before_us],
                 after_us: vec![after_us],
+                stream_us: vec![stream_us],
             }),
         }
     }
@@ -76,27 +79,29 @@ impl Benchmarks {
     // Medians.
     fn report(mut self) {
         println!(
-            "{:<40} {:>9} {:>9}",
-            "working set read µs", "before", "after"
+            "{:<40} {:>11} {:>11} {:>11}",
+            "µs", "read before", "read after", "stream"
         );
         for line in &mut self.lines {
             line.before_us.sort_by(f64::total_cmp);
             line.after_us.sort_by(f64::total_cmp);
+            line.stream_us.sort_by(f64::total_cmp);
             println!(
-                "{:<40} {:>9.1} {:>9.1}",
+                "{:<40} {:>11.1} {:>11.1} {:>11.1}",
                 line.name,
                 line.before_us[ROUNDS / 2],
-                line.after_us[ROUNDS / 2]
+                line.after_us[ROUNDS / 2],
+                line.stream_us[ROUNDS / 2]
             );
         }
     }
 }
 
 // Seconds to read a working set of `bytes` in its order, before and after pushing `bytes` into the
-// ring in 1 KiB slices of the same data. The ring holds `bytes`, so nothing pops during the reads
-// and they see the stores alone. The ring is popped empty after, in 1 KiB slices. The working set
-// is returned.
-fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
+// ring in slices of the same data, and seconds the push takes, flush included. The ring holds
+// `bytes`, so nothing pops during the reads and they see the stores alone. The ring is popped empty
+// after, in slices. The working set is returned.
+fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     let n = bytes / size_of::<Word>();
     assert_eq!(n % SLICE_WORDS, 0);
     let slice: [Word; SLICE_WORDS] = array::from_fn(|i| Word([i as u64; 4]));
@@ -123,10 +128,12 @@ fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
         }
     }
     let before = read(&set);
+    let start = Instant::now();
     stream(&mut ring, &slice, n);
+    let streaming = start.elapsed().as_secs_f64();
     let after = read(&set);
     assert_eq!(drain(&mut ring, n), sum(n));
-    (before, after, set)
+    (before, after, streaming, set)
 }
 
 // Seconds to read every word in `order`.
@@ -149,7 +156,7 @@ fn stream<R: Ring>(ring: &mut R, slice: &[Word; SLICE_WORDS], n: usize) {
     ring.flush();
 }
 
-// Pops `n` words in 1 KiB slices and sums them. They are all in.
+// Pops `n` words in slices and sums them. They are all in.
 fn drain<R: Ring>(ring: &mut R, n: usize) -> u64 {
     let mut buffer = [Word([0; 4]); SLICE_WORDS];
     let (mut sum, mut received) = (0, 0);
