@@ -1,73 +1,84 @@
-use std::array;
+// Throughput of a producer and a consumer thread streaming through a single-channel ring, for
+// stream-ring and for rtrb through the same calls.
+
 use std::hint;
 use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
-use stream_ring::fixed::{Consumer, Producer, StreamRing};
+use stream_ring::fixed;
 
 const RING_BYTES: usize = 1 << 16;
-const COUNT: usize = 1 << 24;
+const COUNT: usize = 1 << 25; // u32 words: 128 MiB a round
 const ROUNDS: usize = 10;
 
-#[rustfmt::skip]
 fn main() {
     let data = fixture();
-    let words = Stream::new(data.each_ref().map(Vec::as_slice));
-    let words_6 = Stream::new(data.each_ref().map(|c| c.as_chunks::<6>().0));
-    let words_14 = Stream::new(data.each_ref().map(|c| c.as_chunks::<14>().0));
+    let words = Stream::new(&data);
+    let words_6 = Stream::new(data.as_chunks::<6>().0);
+    let words_14 = Stream::new(data.as_chunks::<14>().0);
 
     let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
-        bench.run("push / pop", words, push_each, pop_each);
-        bench.run("push / read_chunk", words, push_each, read_chunks);
-        bench.run("push_slice 2048 B / pop", words, push_slices::<_, 512>, pop_each);
-
-        bench.relative_start();
-        bench.run("push_slice 56 B / read_chunk", words, push_slices::<_, 14>, read_chunks);
-        bench.run("push_slice 72 B / read_chunk", words, push_slices::<_, 18>, read_chunks);
-        bench.run("push_slice 64 B / read_chunk", words, push_slices::<_, 16>, read_chunks);
-        bench.relative_end();
-        
-        bench.relative_start();
-        bench.run("push_slice 128 B / read_chunk", words, push_slices::<_, 32>, read_chunks);
-        bench.run("push_slice 512 B / read_chunk", words, push_slices::<_, 128>, read_chunks);
-        bench.run("push_slice 2048 B / read_chunk", words, push_slices::<_, 512>, read_chunks);
-        bench.run("push_slice 8192 B / read_chunk", words, push_slices::<_, 2048>, read_chunks);
-        bench.relative_end();
-        
-        bench.relative_start();
-        bench.run("push_slice 56 B / pop_slice 56 B", words, push_slices::<_, 14>, pop_slices::<_, 14>);
-        bench.run("push_slice 64 B / pop_slice 64 B", words, push_slices::<_, 16>, pop_slices::<_, 16>);
-        bench.run("push_slice 72 B / pop_slice 72 B", words, push_slices::<_, 18>, pop_slices::<_, 18>);
-        bench.relative_end();
-
-        bench.relative_start();
-        bench.run("push_slice 128 B / pop_slice 128 B", words, push_slices::<_, 32>, pop_slices::<_, 32>);
-        bench.run("push_slice 512 B / pop_slice 512 B", words, push_slices::<_, 128>, pop_slices::<_, 128>);
-        bench.run("push_slice 2048 B / pop_slice 2048 B", words, push_slices::<_, 512>, pop_slices::<_, 512>);
-        bench.run("push_slice 8192 B / pop_slice 8192 B", words, push_slices::<_, 2048>, pop_slices::<_, 2048>);
-        bench.relative_end();
-
-        bench.run("push 4 B / pop_slice", words, push_each, pop_slices::<_, 256>);
-        bench.run("push 24 B / pop_slice", words_6, push_each, pop_slices::<_, 256>);
-        bench.run("push 56 B / pop_slice", words_14, push_each, pop_slices::<_, 256>);
+        suite::<StreamRing>(&mut bench, words, words_6, words_14);
+        suite::<Rtrb>(&mut bench, words, words_6, words_14);
     }
     bench.report();
 }
 
+// One round of every benchmark on `R`.
+#[rustfmt::skip]
+fn suite<R: Ring>(
+    bench: &mut Benchmarks,
+    words: Stream<u32>,
+    words_6: Stream<[u32; 6]>,
+    words_14: Stream<[u32; 14]>,
+) {
+    bench.run::<R, _>("push / pop", words, push_each, pop_each);
+    bench.run::<R, _>("push / read_chunk", words, push_each, read_chunks);
+    bench.run::<R, _>("push_slice 2048 B / pop", words, push_slices::<_, 512>, pop_each);
+
+    bench.relative_start();
+    bench.run::<R, _>("push_slice 56 B / read_chunk", words, push_slices::<_, 14>, read_chunks);
+    bench.run::<R, _>("push_slice 72 B / read_chunk", words, push_slices::<_, 18>, read_chunks);
+    bench.run::<R, _>("push_slice 64 B / read_chunk", words, push_slices::<_, 16>, read_chunks);
+    bench.relative_end();
+
+    bench.relative_start();
+    bench.run::<R, _>("push_slice 128 B / read_chunk", words, push_slices::<_, 32>, read_chunks);
+    bench.run::<R, _>("push_slice 512 B / read_chunk", words, push_slices::<_, 128>, read_chunks);
+    bench.run::<R, _>("push_slice 2048 B / read_chunk", words, push_slices::<_, 512>, read_chunks);
+    bench.run::<R, _>("push_slice 8192 B / read_chunk", words, push_slices::<_, 2048>, read_chunks);
+    bench.relative_end();
+
+    bench.relative_start();
+    bench.run::<R, _>("push_slice 56 B / pop_slice 56 B", words, push_slices::<_, 14>, pop_slices::<_, 14>);
+    bench.run::<R, _>("push_slice 64 B / pop_slice 64 B", words, push_slices::<_, 16>, pop_slices::<_, 16>);
+    bench.run::<R, _>("push_slice 72 B / pop_slice 72 B", words, push_slices::<_, 18>, pop_slices::<_, 18>);
+    bench.relative_end();
+
+    bench.relative_start();
+    bench.run::<R, _>("push_slice 128 B / pop_slice 128 B", words, push_slices::<_, 32>, pop_slices::<_, 32>);
+    bench.run::<R, _>("push_slice 512 B / pop_slice 512 B", words, push_slices::<_, 128>, pop_slices::<_, 128>);
+    bench.run::<R, _>("push_slice 2048 B / pop_slice 2048 B", words, push_slices::<_, 512>, pop_slices::<_, 512>);
+    bench.run::<R, _>("push_slice 8192 B / pop_slice 8192 B", words, push_slices::<_, 2048>, pop_slices::<_, 2048>);
+    bench.relative_end();
+
+    bench.run::<R, _>("push 4 B / pop_slice", words, push_each, pop_slices::<_, 256>);
+    bench.run::<R, _>("push 24 B / pop_slice", words_6, push_each, pop_slices::<_, 256>);
+    bench.run::<R, _>("push 56 B / pop_slice", words_14, push_each, pop_slices::<_, 256>);
+}
+
 // xorshift32
-fn fixture() -> [Vec<u32>; 2] {
+fn fixture() -> Vec<u32> {
     let mut state = 0x9E37_79B9u32;
-    array::from_fn(|_| {
-        (0..COUNT)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                state
-            })
-            .collect()
-    })
+    (0..COUNT)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        })
+        .collect()
 }
 
 trait Element: Copy + Default + Send + Sync {
@@ -91,55 +102,52 @@ where
 
 #[derive(Clone, Copy)]
 struct Stream<'a, T> {
-    channels: [&'a [T]; 2],
+    words: &'a [T],
     sum: u32,
 }
 
 impl<'a, T: Element> Stream<'a, T> {
-    fn new(channels: [&'a [T]; 2]) -> Self {
-        let sum = channels
-            .into_iter()
-            .flatten()
+    fn new(words: &'a [T]) -> Self {
+        let sum = words
+            .iter()
             .fold(0, |sum: u32, v| sum.wrapping_add(v.checksum()));
-        Self { channels, sum }
+        Self { words, sum }
     }
 
     fn len(&self) -> usize {
-        self.channels[0].len()
+        self.words.len()
     }
 
     fn bytes(&self) -> usize {
-        2 * size_of_val(self.channels[0])
+        size_of_val(self.words)
     }
 }
 
-fn push_each<T: Element>(mut producer: Producer<T, 2>, stream: Stream<T>) {
-    let [a, b] = stream.channels;
-    for (&a, &b) in a.iter().zip(b) {
-        while !producer.push([a, b]) {
+fn push_each<T: Element>(mut producer: impl Producer<T>, stream: Stream<T>) {
+    for &value in stream.words {
+        while !producer.push(value) {
             hint::spin_loop();
         }
     }
     producer.flush();
 }
 
-fn push_slices<T: Element, const LEN: usize>(mut producer: Producer<T, 2>, stream: Stream<T>) {
-    let [a, b] = stream.channels;
-    for (a, b) in a.chunks(LEN).zip(b.chunks(LEN)) {
-        while !producer.push_entire_slice(&[a, b]) {
+fn push_slices<T: Element, const LEN: usize>(mut producer: impl Producer<T>, stream: Stream<T>) {
+    for slice in stream.words.chunks(LEN) {
+        while !producer.push_entire_slice(slice) {
             hint::spin_loop();
         }
     }
     producer.flush();
 }
 
-fn pop_each<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
+fn pop_each<T: Element>(mut consumer: impl Consumer<T>, stream: Stream<T>) {
     let mut sum = 0u32;
     let mut received = 0;
     while received < stream.len() {
         match consumer.pop() {
-            Some([a, b]) => {
-                sum = sum.wrapping_add(a.checksum()).wrapping_add(b.checksum());
+            Some(v) => {
+                sum = sum.wrapping_add(v.checksum());
                 received += 1;
             }
             None => hint::spin_loop(),
@@ -148,52 +156,169 @@ fn pop_each<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
     assert_eq!(sum, stream.sum);
 }
 
-fn pop_slices<T: Element, const LEN: usize>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
-    let (mut a, mut b) = ([T::default(); LEN], [T::default(); LEN]);
+fn pop_slices<T: Element, const LEN: usize>(mut consumer: impl Consumer<T>, stream: Stream<T>) {
+    let mut buffer = [T::default(); LEN];
     let mut sum = 0u32;
     let mut received = 0;
     while received < stream.len() {
-        let count = consumer.pop_partial_slice(&mut [&mut a, &mut b]);
+        let count = consumer.pop_partial_slice(&mut buffer);
         if count == 0 {
             hint::spin_loop();
             continue;
         }
-        for slice in [&a[..count], &b[..count]] {
-            for v in slice {
-                sum = sum.wrapping_add(v.checksum());
-            }
+        for v in &buffer[..count] {
+            sum = sum.wrapping_add(v.checksum());
         }
         received += count;
     }
     assert_eq!(sum, stream.sum);
 }
 
-fn read_chunks<T: Element>(mut consumer: Consumer<T, 2>, stream: Stream<T>) {
+fn read_chunks<T: Element>(mut consumer: impl Consumer<T>, stream: Stream<T>) {
     let mut sum = 0u32;
     let mut received = 0;
     while received < stream.len() {
-        let chunk = consumer.read_chunk(consumer.slots()).unwrap();
-        if chunk.is_empty() {
-            hint::spin_loop();
-            continue;
-        }
-        for channel in 0..2 {
-            let (first, second) = chunk.as_slices(channel);
+        let count = consumer.read_chunk(|first, second| {
             for slice in [first, second] {
                 for v in slice {
                     sum = sum.wrapping_add(v.checksum());
                 }
             }
+        });
+        if count == 0 {
+            hint::spin_loop();
+            continue;
         }
-        received += chunk.len();
-        chunk.commit_all();
+        received += count;
     }
     assert_eq!(sum, stream.sum);
 }
 
+// A ring split into the ends the two threads take.
+trait Ring {
+    const NAME: &str;
+    type Producer<T: Element>: Producer<T>;
+    type Consumer<T: Element>: Consumer<T>;
+    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>);
+}
+
+trait Producer<T>: Send {
+    // False when the value doesn't fit.
+    fn push(&mut self, value: T) -> bool;
+    // False when the whole slice doesn't fit.
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool;
+    fn flush(&mut self);
+}
+
+trait Consumer<T>: Send {
+    fn pop(&mut self) -> Option<T>;
+    // Elements popped into the front of `buffer`.
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize;
+    // Hands every element in the ring to `read` where it lies, as two slices, then pops them.
+    // Returns how many.
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize;
+}
+
+// Non-temporal stores, and non-temporal loads into the buffer. One channel, as rtrb has.
+struct StreamRing;
+
+impl Ring for StreamRing {
+    const NAME: &str = "stream-ring";
+    type Producer<T: Element> = fixed::Producer<T, 1>;
+    type Consumer<T: Element> = fixed::Consumer<T, 1>;
+
+    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
+        fixed::StreamRing::new(capacity)
+    }
+}
+
+// `Type::method` paths name the inherent methods, which win over these of the same name.
+impl<T: Element> Producer<T> for fixed::Producer<T, 1> {
+    fn push(&mut self, value: T) -> bool {
+        fixed::Producer::push(self, [value])
+    }
+
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
+        fixed::Producer::push_entire_slice(self, &[slice])
+    }
+
+    fn flush(&mut self) {
+        fixed::Producer::flush(self);
+    }
+}
+
+impl<T: Element> Consumer<T> for fixed::Consumer<T, 1> {
+    fn pop(&mut self) -> Option<T> {
+        fixed::Consumer::pop(self).map(|[v]| v)
+    }
+
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
+        fixed::Consumer::pop_partial_slice(self, &mut [buffer])
+    }
+
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
+        let slots = self.slots();
+        let chunk = fixed::Consumer::read_chunk(self, slots).unwrap();
+        let (first, second) = chunk.as_slices(0);
+        read(first, second);
+        chunk.commit_all();
+        slots
+    }
+}
+
+// Plain stores, and `copy_from_slice` into the buffer.
+struct Rtrb;
+
+impl Ring for Rtrb {
+    const NAME: &str = "rtrb";
+    type Producer<T: Element> = rtrb::Producer<T>;
+    type Consumer<T: Element> = rtrb::Consumer<T>;
+
+    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
+        rtrb::RingBuffer::new(capacity)
+    }
+}
+
+// `Type::method` paths name the inherent methods, which win over these of the same name.
+impl<T: Element> Producer<T> for rtrb::Producer<T> {
+    fn push(&mut self, value: T) -> bool {
+        rtrb::Producer::push(self, value).is_ok()
+    }
+
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
+        rtrb::Producer::push_entire_slice(self, slice).is_ok()
+    }
+
+    // Every push is published already.
+    fn flush(&mut self) {}
+}
+
+impl<T: Element> Consumer<T> for rtrb::Consumer<T> {
+    fn pop(&mut self) -> Option<T> {
+        rtrb::Consumer::pop(self).ok()
+    }
+
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
+        rtrb::Consumer::pop_partial_slice(self, buffer).0.len()
+    }
+
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
+        let slots = self.slots();
+        let chunk = rtrb::Consumer::read_chunk(self, slots).unwrap();
+        let (first, second) = chunk.as_slices();
+        read(first, second);
+        chunk.commit_all();
+        slots
+    }
+}
+
 enum Line {
     // GB/s of every round
-    Bench(&'static str, Vec<f64>),
+    Bench {
+        name: &'static str,
+        ring: &'static str,
+        rates: Vec<f64>,
+    },
     RelativeStart,
     RelativeEnd,
 }
@@ -216,16 +341,20 @@ impl Benchmarks {
         self.markers.push(Line::RelativeEnd);
     }
 
-    fn run<'a, T: Element>(
+    fn run<'a, R: Ring, T: Element>(
         &mut self,
         name: &'static str,
         stream: Stream<'a, T>,
-        produce: impl FnOnce(Producer<T, 2>, Stream<'a, T>) + Send,
-        consume: impl FnOnce(Consumer<T, 2>, Stream<'a, T>) + Send,
+        produce: impl FnOnce(R::Producer<T>, Stream<'a, T>) + Send,
+        consume: impl FnOnce(R::Consumer<T>, Stream<'a, T>) + Send,
     ) {
-        let rate = stream.bytes() as f64 / 1e9 / round(stream, produce, consume);
+        let rate = stream.bytes() as f64 / 1e9 / round::<R, T>(stream, produce, consume);
         let rates = self.lines.iter_mut().find_map(|line| match line {
-            Line::Bench(n, rates) if *n == name => Some(rates),
+            Line::Bench {
+                name: n,
+                ring,
+                rates,
+            } if *n == name && *ring == R::NAME => Some(rates),
             _ => None,
         });
         match rates {
@@ -235,24 +364,40 @@ impl Benchmarks {
             }
             None => {
                 self.lines.append(&mut self.markers);
-                self.lines.push(Line::Bench(name, vec![rate]));
+                self.lines.push(Line::Bench {
+                    name,
+                    ring: R::NAME,
+                    rates: vec![rate],
+                });
             }
         }
     }
 
+    // A section for each ring. A relative line compares with the line above it.
     fn report(mut self) {
         self.lines.append(&mut self.markers);
-        println!(
-            "{:<38} {:>6} {:>6} {:>7} {:>7}",
-            "GB/s", "median", "best", "block", "tp"
-        );
+        let mut section = None; // ring of the lines above
         let mut relative = false;
         let mut above = None; // block bytes and median of the line above
         for line in &mut self.lines {
             match line {
                 Line::RelativeStart => (relative, above) = (true, None),
                 Line::RelativeEnd => relative = false,
-                Line::Bench(name, rates) => {
+                Line::Bench { name, ring, rates } => {
+                    if section != Some(*ring) {
+                        if section.is_some() {
+                            println!();
+                        }
+                        println!(
+                            "{:<38} {:>6} {:>6} {:>7} {:>7}",
+                            format!("{ring} GB/s"),
+                            "median",
+                            "best",
+                            "block",
+                            "tp"
+                        );
+                        section = Some(*ring);
+                    }
                     rates.sort_by(f64::total_cmp);
                     let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
                     print!("{name:<38} {median:>6.2} {best:>6.2}");
@@ -281,12 +426,12 @@ fn block_bytes(name: &str) -> f64 {
 }
 
 // Seconds from the producer's first push to the consumer's last read.
-fn round<'a, T: Element>(
+fn round<'a, R: Ring, T: Element>(
     stream: Stream<'a, T>,
-    produce: impl FnOnce(Producer<T, 2>, Stream<'a, T>) + Send,
-    consume: impl FnOnce(Consumer<T, 2>, Stream<'a, T>) + Send,
+    produce: impl FnOnce(R::Producer<T>, Stream<'a, T>) + Send,
+    consume: impl FnOnce(R::Consumer<T>, Stream<'a, T>) + Send,
 ) -> f64 {
-    let (producer, consumer) = StreamRing::new(RING_BYTES / size_of::<T>());
+    let (producer, consumer) = R::new::<T>(RING_BYTES / size_of::<T>());
     let start = &Barrier::new(2);
     thread::scope(|s| {
         let producer = s.spawn(move || {
