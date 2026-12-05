@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+rtrb = "0.3"
 stream-ring = { path = "../stream-ring" }
 
 # Otherwise `cargo bench -- <args>` also hands the args to libtest for this lib, which rejects them.
@@ -15,6 +16,10 @@ bench = false
 
 [[bench]]
 name = "throughput"
+harness = false
+
+[[bench]]
+name = "cache_pollution"
 harness = false
 
 # Not the workspace lints: benchmark code doesn't need docs on every item.

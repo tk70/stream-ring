@@ -8,6 +8,8 @@ use core::mem::MaybeUninit;
 use core::slice;
 use std::sync::Arc;
 
+use crate::nt;
+
 const fn elem_bytes<T, const N: usize>() -> u64 {
     assert!(N > 0);
     let size = size_of::<T>() as u64;
@@ -151,11 +153,12 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         self.raw.is_abandoned()
     }
 
+    // The caller checked `slots`, whose Acquire load of `head` orders the non-temporal loads.
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
         let bytes = count as u64 * Self::ELEM_BYTES;
         for (channel, out) in output.iter_mut().enumerate() {
             let (first, second) = self.raw.slices(channel, bytes);
-            join(first, second, bytes_mut(&mut out[..count]));
+            join_nt(first, second, bytes_mut(&mut out[..count]));
         }
         self.release(count);
     }
@@ -251,6 +254,18 @@ fn join(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeU
     let (out_first, out_second) = out.split_at_mut(first.len());
     out_first.copy_from_slice(first);
     out_second.copy_from_slice(second);
+}
+
+// `join` with non-temporal loads from the ring: the consumer reads these bytes once, so they
+// shouldn't push its own data out of the cache. Only after an Acquire load of `head`.
+fn join_nt(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeUninit<u8>]) {
+    let (out_first, out_second) = out.split_at_mut(first.len());
+    assert_eq!(out_second.len(), second.len());
+    // SAFETY: each source has the length of its destination, and the ring never overlaps `out`.
+    unsafe {
+        nt::load_bytes(out_first.as_mut_ptr().cast(), first.as_ptr().cast(), first.len());
+        nt::load_bytes(out_second.as_mut_ptr().cast(), second.as_ptr().cast(), second.len());
+    }
 }
 
 /// ```compile_fail,E0080

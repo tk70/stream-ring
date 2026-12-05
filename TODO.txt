@@ -1,0 +1,10 @@
+1. do we need this
+
+if byte_len > self.room(head, tail) {
+    // Let the consumer drain the staged bytes. A push that fits only without them would
+    // otherwise fail until the user flushes.
+    self.flush();
+    return false;
+}
+
+2. prefault method/ctor. Fission needs prefaulting, benchmarks need prefaulting, rtrb prefaults. Analyze the 3 cases and make interface decision.

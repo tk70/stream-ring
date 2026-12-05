@@ -1,10 +1,44 @@
 pub(crate) const LINE_BYTES: u64 = 128;
 
-pub(crate) use imp::{fence, store_line};
+pub(crate) use imp::{fence, load_bytes, store_line};
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod imp {
     use core::arch::asm;
+    use core::ptr;
+
+    /// Copies `len` bytes from `src` to `dst`, reading `src` with non-temporal loads. The stores
+    /// to `dst` are plain, so the copy stays cached. A tail under 64 bytes uses plain loads.
+    ///
+    /// `LDNP` doesn't keep the ordering an address dependency gives, so an Acquire load or fence
+    /// must order these reads after the store that published `src`.
+    ///
+    /// # Safety
+    /// `src` is valid for reads and `dst` for writes of `len` bytes, and they don't overlap.
+    #[inline]
+    pub(crate) unsafe fn load_bytes(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+        while len >= 64 {
+            unsafe {
+                asm!(
+                    "ldnp q0, q1, [{src}]",
+                    "ldnp q2, q3, [{src}, #32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{dst}, #32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack, preserves_flags),
+                );
+                src = src.add(64);
+                dst = dst.add(64);
+            }
+            len -= 64;
+        }
+        unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+    }
 
     /// # Safety
     /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, `dst` is aligned to 16.
@@ -94,6 +128,16 @@ mod imp {
         }
     }
 
+    /// Copies `len` bytes from `src` to `dst` with plain loads. x86 has no non-temporal load for
+    /// write-back memory: `MOVNTDQA` differs from a plain load only on write-combining memory.
+    ///
+    /// # Safety
+    /// `src` is valid for reads and `dst` for writes of `len` bytes, and they don't overlap.
+    #[inline]
+    pub(crate) unsafe fn load_bytes(dst: *mut u8, src: *const u8, len: usize) {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+
     #[inline(always)]
     pub(crate) fn fence() {
         // SAFETY: SSE is part of the x86_64 baseline. The call still needs `unsafe`: only a
@@ -105,6 +149,13 @@ mod imp {
 // Plain stores: the Release store that publishes them needs no extra fence.
 #[cfg(any(miri, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod imp {
+    /// # Safety
+    /// `src` is valid for reads and `dst` for writes of `len` bytes, and they don't overlap.
+    #[inline]
+    pub(crate) unsafe fn load_bytes(dst: *mut u8, src: *const u8, len: usize) {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+
     /// # Safety
     /// `src` is valid for reads and `dst` for writes of `LINE_BYTES` bytes, and they don't overlap.
     #[inline(always)]
