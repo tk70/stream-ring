@@ -1,0 +1,6 @@
+# Build for the CPU of the machine that builds, so `nt::store_line` uses the widest streaming store
+# it has: AVX-512, else AVX, else SSE2. Only for this workspace's own builds (tests, benches): a crate
+# that depends on stream-ring builds with its own flags. The binaries need a CPU with the same
+# features. x86_64 only, since the aarch64 code doesn't depend on target features.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=native"]
