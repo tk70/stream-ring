@@ -4,6 +4,7 @@
 use std::array;
 use std::time::{Duration, Instant};
 use stream_ring::fixed;
+use stream_ring_bench::affinity;
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
@@ -12,7 +13,9 @@ const WARM_UP: Duration = Duration::from_millis(10);
 
 #[rustfmt::skip]
 fn main() {
-    performance_cores();
+    let [cpu] = affinity::choose();
+    cpu.pin();
+    println!("on {cpu}\n");
     let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
         bench.run::<StreamRing>(1.0, 0.0);
@@ -246,18 +249,3 @@ impl Ring for Rtrb {
         count
     }
 }
-
-// No thread affinity on macOS. User-interactive QoS keeps the thread on the performance cores
-// while they are free.
-#[cfg(target_os = "macos")]
-fn performance_cores() {
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-    let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-    assert_eq!(result, 0);
-}
-
-#[cfg(not(target_os = "macos"))]
-fn performance_cores() {}

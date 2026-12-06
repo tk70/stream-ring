@@ -6,18 +6,22 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
 use stream_ring::fixed;
+use stream_ring_bench::affinity::{self, Cpu};
 
 const RING_BYTES: usize = 1 << 16;
 const COUNT: usize = 1 << 25; // u32 words: 128 MiB a round
 const ROUNDS: usize = 10;
 
 fn main() {
+    let [producer, consumer] = affinity::choose();
+    println!("producer on {producer}, consumer on {consumer}\n");
+
     let data = fixture();
     let words = Stream::new(&data);
     let words_6 = Stream::new(data.as_chunks::<6>().0);
     let words_14 = Stream::new(data.as_chunks::<14>().0);
 
-    let mut bench = Benchmarks::default();
+    let mut bench = Benchmarks::new([producer, consumer]);
     for _ in 0..ROUNDS {
         suite::<StreamRing>(&mut bench, words, words_6, words_14);
         suite::<Rtrb>(&mut bench, words, words_6, words_14);
@@ -324,8 +328,9 @@ enum Line {
 }
 
 // Lines in the order they first ran.
-#[derive(Default)]
 struct Benchmarks {
+    // of the producer and the consumer
+    cpus: [Cpu; 2],
     lines: Vec<Line>,
     // Markers wait for the next run and are kept only before a benchmark's first round, so later
     // rounds don't add them again.
@@ -333,6 +338,14 @@ struct Benchmarks {
 }
 
 impl Benchmarks {
+    fn new(cpus: [Cpu; 2]) -> Self {
+        Self {
+            cpus,
+            lines: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
+
     fn relative_start(&mut self) {
         self.markers.push(Line::RelativeStart);
     }
@@ -348,7 +361,7 @@ impl Benchmarks {
         produce: impl FnOnce(R::Producer<T>, Stream<'a, T>) + Send,
         consume: impl FnOnce(R::Consumer<T>, Stream<'a, T>) + Send,
     ) {
-        let rate = stream.bytes() as f64 / 1e9 / round::<R, T>(stream, produce, consume);
+        let rate = stream.bytes() as f64 / 1e9 / round::<R, T>(self.cpus, stream, produce, consume);
         let rates = self.lines.iter_mut().find_map(|line| match line {
             Line::Bench {
                 name: n,
@@ -427,6 +440,7 @@ fn block_bytes(name: &str) -> f64 {
 
 // Seconds from the producer's first push to the consumer's last read.
 fn round<'a, R: Ring, T: Element>(
+    [producer_cpu, consumer_cpu]: [Cpu; 2],
     stream: Stream<'a, T>,
     produce: impl FnOnce(R::Producer<T>, Stream<'a, T>) + Send,
     consume: impl FnOnce(R::Consumer<T>, Stream<'a, T>) + Send,
@@ -435,14 +449,14 @@ fn round<'a, R: Ring, T: Element>(
     let start = &Barrier::new(2);
     thread::scope(|s| {
         let producer = s.spawn(move || {
-            performance_cores();
+            producer_cpu.pin();
             start.wait();
             let begin = Instant::now();
             produce(producer, stream);
             begin
         });
         let consumer = s.spawn(move || {
-            performance_cores();
+            consumer_cpu.pin();
             start.wait();
             consume(consumer, stream);
             Instant::now()
@@ -452,18 +466,3 @@ fn round<'a, R: Ring, T: Element>(
         (end - begin).as_secs_f64()
     })
 }
-
-// No thread affinity on macOS. User-interactive QoS keeps the thread on the performance cores
-// while they are free.
-#[cfg(target_os = "macos")]
-fn performance_cores() {
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    }
-    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-    let result = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
-    assert_eq!(result, 0);
-}
-
-#[cfg(not(target_os = "macos"))]
-fn performance_cores() {}

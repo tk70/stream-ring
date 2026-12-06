@@ -10,6 +10,9 @@ publish = false
 rtrb = "0.3"
 stream-ring = { path = "../stream-ring" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 # Otherwise `cargo bench -- <args>` also hands the args to libtest for this lib, which rejects them.
 [lib]
 bench = false
