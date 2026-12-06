@@ -386,48 +386,116 @@ impl Benchmarks {
         }
     }
 
-    // A section for each ring. A relative line compares with the line above it.
+    // A section for each ring, then, for two rings, one of the first's median and best over the
+    // second's, without the relative columns: the block steps are the same as above, and a ratio of
+    // the rings' steps is easier read off their sections.
     fn report(mut self) {
         self.lines.append(&mut self.markers);
-        let mut section = None; // ring of the lines above
-        let mut relative = false;
-        let mut above = None; // block bytes and median of the line above
         for line in &mut self.lines {
-            match line {
-                Line::RelativeStart => (relative, above) = (true, None),
-                Line::RelativeEnd => relative = false,
-                Line::Bench { name, ring, rates } => {
-                    if section != Some(*ring) {
-                        if section.is_some() {
-                            println!();
-                        }
-                        println!(
-                            "{:<38} {:>6} {:>6} {:>7} {:>7}",
-                            format!("{ring} GB/s"),
-                            "median",
-                            "best",
-                            "block",
-                            "tp"
-                        );
-                        section = Some(*ring);
-                    }
-                    rates.sort_by(f64::total_cmp);
-                    let (median, best) = (rates[ROUNDS / 2], rates[ROUNDS - 1]);
-                    print!("{name:<38} {median:>6.2} {best:>6.2}");
-                    if relative {
-                        let bytes = block_bytes(name);
-                        if let Some((above_bytes, above_median)) = above {
-                            let block = format!("×{:.2}", bytes / above_bytes);
-                            let tp = format!("×{:.2}", median / above_median);
-                            print!(" {block:>7} {tp:>7}");
-                        }
-                        above = Some((bytes, median));
-                    }
-                    println!();
+            if let Line::Bench { rates, .. } = line {
+                rates.sort_by(f64::total_cmp);
+            }
+        }
+        let sections = sections(&self.lines);
+        for (i, &(ring, lines)) in sections.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+            print_section(&format!("{ring} GB/s"), lines, true, |_, rates| {
+                median_best(rates)
+            });
+        }
+        if let &[(a, a_lines), (b, b_lines)] = sections.as_slice() {
+            println!();
+            print_section(&format!("{a}/{b}"), a_lines, false, |name, rates| {
+                let (a_median, a_best) = median_best(rates);
+                let (b_median, b_best) = median_best(rates_of(b_lines, name));
+                (a_median / b_median, a_best / b_best)
+            });
+        }
+    }
+}
+
+// The lines of each ring, in order. A marker goes with the line after it.
+fn sections(lines: &[Line]) -> Vec<(&'static str, &[Line])> {
+    let mut sections = Vec::new();
+    let mut start = 0;
+    let mut ring = None; // of the lines above
+    let mut marker = None; // first since the last benchmark line
+    for (i, line) in lines.iter().enumerate() {
+        match line {
+            Line::Bench { ring: r, .. } => {
+                if let Some(ring) = ring
+                    && ring != *r
+                {
+                    let end = marker.unwrap_or(i);
+                    sections.push((ring, &lines[start..end]));
+                    start = end;
                 }
+                (ring, marker) = (Some(*r), None);
+            }
+            _ => {
+                marker.get_or_insert(i);
             }
         }
     }
+    if let Some(ring) = ring {
+        sections.push((ring, &lines[start..]));
+    }
+    sections
+}
+
+// A header, then a row of each benchmark line with the median and best `stats` give for its name
+// and sorted rates. With `relative` columns, a relative line compares with the line above it.
+fn print_section(
+    title: &str,
+    lines: &[Line],
+    relative: bool,
+    stats: impl Fn(&str, &[f64]) -> (f64, f64),
+) {
+    print!("{title:<38} {:>6} {:>6}", "median", "best");
+    if relative {
+        print!(" {:>7} {:>7}", "block", "tp");
+    }
+    println!();
+    let mut in_group = false;
+    let mut above = None; // block bytes and median of the line above
+    for line in lines {
+        match line {
+            Line::RelativeStart => (in_group, above) = (true, None),
+            Line::RelativeEnd => in_group = false,
+            Line::Bench { name, rates, .. } => {
+                let (median, best) = stats(name, rates);
+                print!("{name:<38} {median:>6.2} {best:>6.2}");
+                if relative && in_group {
+                    let bytes = block_bytes(name);
+                    if let Some((above_bytes, above_median)) = above {
+                        let block = format!("×{:.2}", bytes / above_bytes);
+                        let tp = format!("×{:.2}", median / above_median);
+                        print!(" {block:>7} {tp:>7}");
+                    }
+                    above = Some((bytes, median));
+                }
+                println!();
+            }
+        }
+    }
+}
+
+// Of sorted rates.
+fn median_best(rates: &[f64]) -> (f64, f64) {
+    (rates[ROUNDS / 2], rates[ROUNDS - 1])
+}
+
+// Rates of the benchmark line `name`.
+fn rates_of<'a>(lines: &'a [Line], name: &str) -> &'a [f64] {
+    lines
+        .iter()
+        .find_map(|line| match line {
+            Line::Bench { name: n, rates, .. } if *n == name => Some(rates.as_slice()),
+            _ => None,
+        })
+        .expect("both rings run every benchmark")
 }
 
 // Read from the name: 64 in "push_slice 64 B / read_chunk".
