@@ -1,22 +1,29 @@
+use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use super::policy::Policy;
 use super::shared::{LINE_BYTES, Line, Shared};
 use crate::nt;
 
-pub(crate) struct Producer<const N: usize> {
+// `pub` only so `Policy` can name it; the module is private.
+pub struct Producer<const N: usize, P: Policy> {
     shared: Arc<Shared<N>>,
     staging: [Line; N],
-    staged: u64, // nonzero only while `head` is a multiple of LINE_BYTES
+    staged: u64,  // nonzero only while `written` is a multiple of LINE_BYTES
+    written: u64, // end of the bytes in the ring; `head` catches up at the next publish
+    _policy: PhantomData<P>,
 }
 
-impl<const N: usize> Producer<N> {
+impl<const N: usize, P: Policy> Producer<N, P> {
     pub(crate) fn new(shared: Arc<Shared<N>>) -> Self {
         Self {
             shared,
             staging: [Line::UNINIT; N],
             staged: 0,
+            written: 0,
+            _policy: PhantomData,
         }
     }
 
@@ -26,7 +33,7 @@ impl<const N: usize> Producer<N> {
     pub(crate) unsafe fn push<T>(&mut self, input: &[&[T]; N], len: usize) -> bool {
         let byte_len = (len * size_of::<T>()) as u64;
 
-        let head = self.shared.head.0.load(Ordering::Relaxed); // Relaxed - only the producer writes it. 
+        let head = self.written;
         let tail = self.shared.tail.0.load(Ordering::Acquire);
 
         if byte_len > self.room(head, tail) {
@@ -52,8 +59,7 @@ impl<const N: usize> Producer<N> {
     fn push_slow(&mut self, input: [*const u8; N], byte_len: u64) {
         debug_assert!(self.staged == 0 || self.staged + byte_len >= LINE_BYTES);
 
-        // Load head relaxed, since only the producer writes it.
-        let mut head = self.shared.head.0.load(Ordering::Relaxed);
+        let mut head = self.written;
 
         let start = head + self.staged; // stream position of input[0]
         let end = start + byte_len;
@@ -66,7 +72,8 @@ impl<const N: usize> Producer<N> {
             self.copy_to_ring(input, head, count);
             head += count;
         }
-        let lines_start = head;
+
+        P::before_emit(self);
 
         // If staging has started, keep staging until the line is full.
         if self.staged != 0 {
@@ -88,12 +95,8 @@ impl<const N: usize> Producer<N> {
             self.stage(input, byte_len - left, left);
         }
 
-        // Only non-temporal stores need the fence. The Release store orders the plain ones.
-        if head != lines_start {
-            nt::fence();
-        }
-
-        self.shared.head.0.store(head, Ordering::Release);
+        self.written = head;
+        P::after_push(self);
     }
 
     /// Optimized version for single element push, that is of power-of-2 size.
@@ -106,7 +109,7 @@ impl<const N: usize> Producer<N> {
         let size = size_of::<T>() as u64;
         debug_assert!(size.is_power_of_two() && size <= LINE_BYTES);
 
-        let head = self.shared.head.0.load(Ordering::Relaxed); // Relaxed - only the producer writes it.
+        let head = self.written;
         let tail = self.shared.tail.0.load(Ordering::Acquire);
         debug_assert!((head + self.staged).is_multiple_of(size));
 
@@ -124,8 +127,8 @@ impl<const N: usize> Producer<N> {
             for (channel, v) in value.into_iter().enumerate() {
                 unsafe { self.ring_at(channel, head).cast::<T>().write(v) };
             }
-            // Plain stores only, so the Release store orders them without a fence.
-            self.shared.head.0.store(head + size, Ordering::Release);
+            self.written = head + size;
+            P::after_push(self);
             return true;
         }
 
@@ -141,15 +144,13 @@ impl<const N: usize> Producer<N> {
             return true;
         }
 
+        P::before_emit(self);
+
         // The line is full. Emit it with non-temporal stores, which need the fence.
         self.emit_line(self.staged_lines(), 0, head);
         self.staged = 0;
-
-        nt::fence();
-        self.shared
-            .head
-            .0
-            .store(head + LINE_BYTES, Ordering::Release);
+        self.written = head + LINE_BYTES;
+        P::after_push(self);
 
         true
     }
@@ -157,26 +158,29 @@ impl<const N: usize> Producer<N> {
     // Out of line: `push` calls it and has to stay small.
     #[inline(never)]
     pub(crate) fn flush(&mut self) {
-        if self.staged == 0 {
+        if self.staged != 0 {
+            // The push that staged these bytes already made room for them.
+            self.copy_to_ring(self.staged_lines(), self.written, self.staged);
+            self.written += self.staged;
+            self.staged = 0;
+        }
+        self.publish();
+    }
+
+    // Makes everything `written` visible to the consumer.
+    pub(crate) fn publish(&self) {
+        // Relaxed: only the producer writes `head`.
+        if self.shared.head.0.load(Ordering::Relaxed) == self.written {
             return;
         }
-
-        let head = self.shared.head.0.load(Ordering::Relaxed);
-
-        // The push that staged these bytes already made room for them.
-        self.copy_to_ring(self.staged_lines(), head, self.staged);
-
-        // Plain stores only, so the Release store orders them without a fence.
-        self.shared
-            .head
-            .0
-            .store(head + self.staged, Ordering::Release);
-        self.staged = 0;
+        // The fence orders the non-temporal stores before it, the Release store the plain ones.
+        nt::fence();
+        self.shared.head.0.store(self.written, Ordering::Release);
     }
 
     /// Bytes that can be pushed. Staged bytes count as used, so `flush` never needs room of its own.
     pub(crate) fn free(&self) -> u64 {
-        let head = self.shared.head.0.load(Ordering::Relaxed);
+        let head = self.written;
         let tail = self.shared.tail.0.load(Ordering::Acquire);
         self.room(head, tail)
     }
@@ -239,7 +243,7 @@ impl<const N: usize> Producer<N> {
     }
 }
 
-impl<const N: usize> Drop for Producer<N> {
+impl<const N: usize, P: Policy> Drop for Producer<N, P> {
     fn drop(&mut self) {
         self.flush();
     }

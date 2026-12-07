@@ -1,3 +1,4 @@
+mod policy;
 mod raw_consumer;
 mod raw_producer;
 mod shared;
@@ -10,6 +11,8 @@ use std::sync::Arc;
 
 use crate::nt;
 
+pub use policy::{Performance, Policy, Visibility};
+
 const fn elem_bytes<T, const N: usize>() -> u64 {
     assert!(N > 0);
     let size = size_of::<T>() as u64;
@@ -17,13 +20,13 @@ const fn elem_bytes<T, const N: usize>() -> u64 {
     size
 }
 
-pub struct StreamRing<T: Copy, const N: usize>(PhantomData<T>);
+pub struct StreamRing<T: Copy, const N: usize, P: Policy = Visibility>(PhantomData<(T, P)>);
 
-impl<T: Copy, const N: usize> StreamRing<T, N> {
+impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(capacity: usize) -> (Producer<T, N>, Consumer<T, N>) {
+    pub fn new(capacity: usize) -> (Producer<T, N, P>, Consumer<T, N>) {
         let bytes = (capacity as u64)
-            .checked_mul(Producer::<T, N>::ELEM_BYTES)
+            .checked_mul(Producer::<T, N, P>::ELEM_BYTES)
             .expect("capacity overflow");
         let shared = Arc::new(shared::Shared::new(bytes));
         let producer = Producer {
@@ -38,12 +41,12 @@ impl<T: Copy, const N: usize> StreamRing<T, N> {
     }
 }
 
-pub struct Producer<T: Copy, const N: usize> {
-    raw: raw_producer::Producer<N>,
+pub struct Producer<T: Copy, const N: usize, P: Policy = Visibility> {
+    raw: raw_producer::Producer<N, P>,
     _t: PhantomData<T>,
 }
 
-impl<T: Copy, const N: usize> Producer<T, N> {
+impl<T: Copy, const N: usize, P: Policy> Producer<T, N, P> {
     const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
     pub fn push(&mut self, value: [T; N]) -> bool {

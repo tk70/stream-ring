@@ -1,7 +1,8 @@
 // Throughput of a producer and a consumer thread streaming through a single-channel ring, for
-// stream-ring and for rtrb through the same calls.
+// stream-ring under each policy and for rtrb through the same calls.
 
 use std::hint;
+use std::marker::PhantomData;
 use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
@@ -23,7 +24,8 @@ fn main() {
 
     let mut bench = Benchmarks::new([producer, consumer]);
     for _ in 0..ROUNDS {
-        suite::<StreamRing>(&mut bench, words, words_6, words_14);
+        suite::<StreamRing<fixed::Visibility>>(&mut bench, words, words_6, words_14);
+        suite::<StreamRing<fixed::Performance>>(&mut bench, words, words_6, words_14);
         suite::<Rtrb>(&mut bench, words, words_6, words_14);
     }
     bench.report();
@@ -224,11 +226,23 @@ trait Consumer<T>: Send {
 }
 
 // Non-temporal stores, and non-temporal loads into the buffer. One channel, as rtrb has.
-struct StreamRing;
+struct StreamRing<P>(PhantomData<P>);
 
-impl Ring for StreamRing {
-    const NAME: &str = "stream-ring";
-    type Producer<T: Element> = fixed::Producer<T, 1>;
+trait Policy: fixed::Policy + Send {
+    const NAME: &str;
+}
+
+impl Policy for fixed::Visibility {
+    const NAME: &str = "stream-ring<Visibility>";
+}
+
+impl Policy for fixed::Performance {
+    const NAME: &str = "stream-ring<Performance>";
+}
+
+impl<P: Policy> Ring for StreamRing<P> {
+    const NAME: &str = P::NAME;
+    type Producer<T: Element> = fixed::Producer<T, 1, P>;
     type Consumer<T: Element> = fixed::Consumer<T, 1>;
 
     fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
@@ -237,7 +251,7 @@ impl Ring for StreamRing {
 }
 
 // `Type::method` paths name the inherent methods, which win over these of the same name.
-impl<T: Element> Producer<T> for fixed::Producer<T, 1> {
+impl<T: Element, P: Policy> Producer<T> for fixed::Producer<T, 1, P> {
     fn push(&mut self, value: T) -> bool {
         fixed::Producer::push(self, [value])
     }
@@ -386,9 +400,9 @@ impl Benchmarks {
         }
     }
 
-    // A section for each ring, then, for two rings, one of the first's median and best over the
-    // second's, without the relative columns: the block steps are the same as above, and a ratio of
-    // the rings' steps is easier read off their sections.
+    // A section for each ring, then one of the second last's median and best over the last's,
+    // without the relative columns: the block steps are the same as above, and a ratio of the
+    // rings' steps is easier read off their sections.
     fn report(mut self) {
         self.lines.append(&mut self.markers);
         for line in &mut self.lines {
@@ -405,7 +419,7 @@ impl Benchmarks {
                 median_best(rates)
             });
         }
-        if let &[(a, a_lines), (b, b_lines)] = sections.as_slice() {
+        if let &[.., (a, a_lines), (b, b_lines)] = sections.as_slice() {
             println!();
             print_section(&format!("{a}/{b}"), a_lines, false, |name, rates| {
                 let (a_median, a_best) = median_best(rates);

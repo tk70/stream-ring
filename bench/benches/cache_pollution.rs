@@ -8,7 +8,7 @@ use stream_ring_bench::affinity;
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
-const SLICE_WORDS: usize = 64; // 2 KiB slices
+const SLICE_WORDS: usize = 32; // 1 KiB slices
 const WARM_UP: Duration = Duration::from_millis(10);
 
 #[rustfmt::skip]
@@ -55,6 +55,7 @@ struct Line {
     before_us: Vec<f64>,
     after_us: Vec<f64>,
     stream_us: Vec<f64>,
+    after_stream_us: Vec<f64>, // read after plus stream, each round
 }
 
 impl Benchmarks {
@@ -64,17 +65,20 @@ impl Benchmarks {
         let name = format!("{mib} MiB, {} blocks / {}", set.blocks, R::NAME);
         self.working_sets.push(set);
         let (before_us, after_us, stream_us) = (before * 1e6, after * 1e6, streaming * 1e6);
+        let after_stream_us = after_us + stream_us;
         match self.lines.iter_mut().find(|line| line.name == name) {
             Some(line) => {
                 line.before_us.push(before_us);
                 line.after_us.push(after_us);
                 line.stream_us.push(stream_us);
+                line.after_stream_us.push(after_stream_us);
             }
             None => self.lines.push(Line {
                 name,
                 before_us: vec![before_us],
                 after_us: vec![after_us],
                 stream_us: vec![stream_us],
+                after_stream_us: vec![after_stream_us],
             }),
         }
     }
@@ -82,19 +86,21 @@ impl Benchmarks {
     // Medians.
     fn report(mut self) {
         println!(
-            "{:<40} {:>11} {:>11} {:>11}",
-            "µs", "read before", "read after", "stream"
+            "{:<40} {:>11} {:>11} {:>11} {:>14}",
+            "µs", "read before", "read after", "stream", "after+stream"
         );
         for line in &mut self.lines {
             line.before_us.sort_by(f64::total_cmp);
             line.after_us.sort_by(f64::total_cmp);
             line.stream_us.sort_by(f64::total_cmp);
+            line.after_stream_us.sort_by(f64::total_cmp);
             println!(
-                "{:<40} {:>11.1} {:>11.1} {:>11.1}",
+                "{:<40} {:>11.1} {:>11.1} {:>11.1} {:>14.1}",
                 line.name,
                 line.before_us[ROUNDS / 2],
                 line.after_us[ROUNDS / 2],
-                line.stream_us[ROUNDS / 2]
+                line.stream_us[ROUNDS / 2],
+                line.after_stream_us[ROUNDS / 2]
             );
         }
     }
