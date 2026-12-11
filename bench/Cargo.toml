@@ -13,6 +13,13 @@ stream-ring = { path = "../stream-ring" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 # Otherwise `cargo bench -- <args>` also hands the args to libtest for this lib, which rejects them.
 [lib]
 bench = false
