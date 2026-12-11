@@ -1,42 +1,65 @@
-// Measuring whether StreamRing producer stores actually mitigate cache pollution.
-// Stream-ring is compared with rtrb on that matter.
+//! Measures whether stream-ring's non-temporal producer stores actually mitigate store-related
+//! cache pollution, compared with rtrb's plain stores. On one thread, for each working set and ring:
+//!
+//! 0. Warm-up: read the working set until it's cached.
+//! 1. Read the entire working set, timed.
+//! 2. Stream as many bytes as the working set into the ring, timed. Nothing pops: the ring holds
+//!    them all, so the reads see the stores alone.
+//! 3. Read the entire working set again, timed.
 
 use std::array;
 use std::time::{Duration, Instant};
 use stream_ring::fixed;
 use stream_ring_bench::affinity;
+use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
 const SLICE_WORDS: usize = 32; // 1 KiB slices
 const WARM_UP: Duration = Duration::from_millis(10);
 
+// Printed before the runs.
+const LEGEND: &str = "\
+Each run:
+  0. warm-up: read the working set until it's cached
+  1. read the entire working set
+  2. stream as many bytes as the working set into the ring, nothing pops
+  3. read the entire working set again
+Columns, µs, median of the rounds:
+  read before   1
+  read after    3
+  stream        2
+  after+stream  3 + 2
+Blocks: linear runs the read order is cut into. 1 reads in order, one per word is a full shuffle.
+";
+
 #[rustfmt::skip]
 fn main() {
     let [cpu] = affinity::choose();
     cpu.pin();
-    println!("on {cpu}\n");
+    println!("on {cpu}, {ROUNDS} rounds\n");
+    println!("{LEGEND}");
     let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
-        bench.run::<StreamRing>(1.0, 0.0);
+        bench.run::<StreamRing<fixed::Visibility>>(1.0, 0.0);
         bench.run::<Rtrb>(1.0, 0.0);
-        bench.run::<StreamRing>(1.0, 0.5);
+        bench.run::<StreamRing<fixed::Visibility>>(1.0, 0.5);
         bench.run::<Rtrb>(1.0, 0.5);
-        bench.run::<StreamRing>(1.0, 1.0);
+        bench.run::<StreamRing<fixed::Visibility>>(1.0, 1.0);
         bench.run::<Rtrb>(1.0, 1.0);
 
-        bench.run::<StreamRing>(4.0, 0.0);
+        bench.run::<StreamRing<fixed::Visibility>>(4.0, 0.0);
         bench.run::<Rtrb>(4.0, 0.0);
-        bench.run::<StreamRing>(4.0, 0.5);
+        bench.run::<StreamRing<fixed::Visibility>>(4.0, 0.5);
         bench.run::<Rtrb>(4.0, 0.5);
-        bench.run::<StreamRing>(4.0, 1.0);
+        bench.run::<StreamRing<fixed::Visibility>>(4.0, 1.0);
         bench.run::<Rtrb>(4.0, 1.0);
 
-        bench.run::<StreamRing>(12.0, 0.0);
+        bench.run::<StreamRing<fixed::Visibility>>(12.0, 0.0);
         bench.run::<Rtrb>(12.0, 0.0);
-        bench.run::<StreamRing>(12.0, 0.5);
+        bench.run::<StreamRing<fixed::Visibility>>(12.0, 0.5);
         bench.run::<Rtrb>(12.0, 0.5);
-        bench.run::<StreamRing>(12.0, 1.0);
+        bench.run::<StreamRing<fixed::Visibility>>(12.0, 1.0);
         bench.run::<Rtrb>(12.0, 1.0);
     }
     bench.report();
@@ -61,7 +84,7 @@ struct Line {
 impl Benchmarks {
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
-        let (before, after, streaming, set) = read_around_stream::<R>(bytes, r);
+        let (before, after, streaming, set) = benchmark::<R>(bytes, r);
         let name = format!("{mib} MiB, {} blocks / {}", set.blocks, R::NAME);
         self.working_sets.push(set);
         let (before_us, after_us, stream_us) = (before * 1e6, after * 1e6, streaming * 1e6);
@@ -86,7 +109,7 @@ impl Benchmarks {
     // Medians.
     fn report(mut self) {
         println!(
-            "{:<40} {:>11} {:>11} {:>11} {:>14}",
+            "{:<47} {:>11} {:>11} {:>11} {:>14}",
             "µs", "read before", "read after", "stream", "after+stream"
         );
         for line in &mut self.lines {
@@ -95,7 +118,7 @@ impl Benchmarks {
             line.stream_us.sort_by(f64::total_cmp);
             line.after_stream_us.sort_by(f64::total_cmp);
             println!(
-                "{:<40} {:>11.1} {:>11.1} {:>11.1} {:>14.1}",
+                "{:<47} {:>11.1} {:>11.1} {:>11.1} {:>14.1}",
                 line.name,
                 line.before_us[ROUNDS / 2],
                 line.after_us[ROUNDS / 2],
@@ -110,7 +133,7 @@ impl Benchmarks {
 // ring in slices of the same data, and seconds the push takes, flush included. The ring holds
 // `bytes`, so nothing pops during the reads and they see the stores alone. The ring is popped empty
 // after, in slices. The working set is returned.
-fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
+fn benchmark<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     let n = bytes / size_of::<Word>();
     assert_eq!(n % SLICE_WORDS, 0);
     let slice: [Word; SLICE_WORDS] = array::from_fn(|i| Word([i as u64; 4]));
@@ -120,11 +143,11 @@ fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingS
     // One untimed lap over the whole ring, which can be longer than `n` words, before the working
     // set is made. It prefaults the ring and brings it back to its start, so the timed push writes
     // the same first `n` words of either ring.
-    let mut ring = R::new(n);
-    let lap = ring.capacity();
+    let (mut producer, mut consumer) = R::new(n);
+    let lap = producer.capacity();
     assert_eq!(lap % SLICE_WORDS, 0);
-    stream(&mut ring, &slice, lap);
-    assert_eq!(drain(&mut ring, lap), sum(lap));
+    stream(&mut producer, &slice, lap);
+    assert_eq!(drain(&mut consumer, lap), sum(lap));
 
     let set = WorkingSet::new(bytes, r);
     // Untimed reads in `order`, which also read `order` itself, for at least `WARM_UP` and at
@@ -136,122 +159,47 @@ fn read_around_stream<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingS
             break;
         }
     }
-    let before = read(&set);
     let start = Instant::now();
-    stream(&mut ring, &slice, n);
-    let streaming = start.elapsed().as_secs_f64();
-    let after = read(&set);
-    assert_eq!(drain(&mut ring, n), sum(n));
+    read(&set);
+    let read_before = Instant::now();
+    stream(&mut producer, &slice, n);
+    let streamed = Instant::now();
+    read(&set);
+    let read_after = Instant::now();
+    assert_eq!(drain(&mut consumer, n), sum(n));
+    let before = (read_before - start).as_secs_f64();
+    let streaming = (streamed - read_before).as_secs_f64();
+    let after = (read_after - streamed).as_secs_f64();
     (before, after, streaming, set)
 }
 
-// Seconds to read every word in `order`.
-fn read(set: &WorkingSet) -> f64 {
-    let before = Instant::now();
+// Reads every word in `order`. The sum is checked inside, so the reads can't move past a timer read
+// after the call.
+fn read(set: &WorkingSet) {
     let sum = set
         .order
         .iter()
         .fold(0, |sum, &i| add_word(sum, &set.words[i as usize]));
-    let after = Instant::now();
     assert_eq!(sum, set.sum);
-    (after - before).as_secs_f64()
 }
 
 // Pushes `slice` until `n` words went in. They all fit.
-fn stream<R: Ring>(ring: &mut R, slice: &[Word; SLICE_WORDS], n: usize) {
+fn stream(producer: &mut impl Producer<Word>, slice: &[Word; SLICE_WORDS], n: usize) {
     for _ in 0..n / SLICE_WORDS {
-        assert!(ring.push(slice));
+        assert!(producer.push_entire_slice(slice));
     }
-    ring.flush();
+    producer.flush();
 }
 
 // Pops `n` words in slices and sums them. They are all in.
-fn drain<R: Ring>(ring: &mut R, n: usize) -> u64 {
+fn drain(consumer: &mut impl Consumer<Word>, n: usize) -> u64 {
     let mut buffer = [Word([0; 4]); SLICE_WORDS];
     let (mut sum, mut received) = (0, 0);
     while received < n {
-        let count = ring.pop(&mut buffer);
+        let count = consumer.pop_partial_slice(&mut buffer);
         assert_ne!(count, 0);
         sum = buffer[..count].iter().fold(sum, add_word);
         received += count;
     }
     sum
-}
-
-// Both ends of a ring.
-trait Ring {
-    const NAME: &str;
-    fn new(capacity: usize) -> Self;
-    // Words it holds, at least the `capacity` asked for.
-    fn capacity(&self) -> usize;
-    // False when the whole slice doesn't fit.
-    fn push(&mut self, slice: &[Word; SLICE_WORDS]) -> bool;
-    fn flush(&mut self);
-    // Words popped into the front of `buffer`.
-    fn pop(&mut self, buffer: &mut [Word; SLICE_WORDS]) -> usize;
-}
-
-// Non-temporal stores, and non-temporal loads into the buffer.
-struct StreamRing(fixed::Producer<Word, 1>, fixed::Consumer<Word, 1>);
-
-impl Ring for StreamRing {
-    const NAME: &str = "stream-ring";
-
-    fn new(capacity: usize) -> Self {
-        let (producer, consumer) = fixed::StreamRing::new(capacity);
-        Self(producer, consumer)
-    }
-
-    fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
-    fn push(&mut self, slice: &[Word; SLICE_WORDS]) -> bool {
-        self.0.push_entire_slice(&[slice])
-    }
-
-    fn flush(&mut self) {
-        self.0.flush();
-    }
-
-    fn pop(&mut self, buffer: &mut [Word; SLICE_WORDS]) -> usize {
-        self.1.pop_partial_slice(&mut [buffer])
-    }
-}
-
-// Plain stores, and `copy_from_slice` into the buffer.
-struct Rtrb(rtrb::Producer<Word>, rtrb::Consumer<Word>);
-
-impl Ring for Rtrb {
-    const NAME: &str = "rtrb";
-
-    fn new(capacity: usize) -> Self {
-        let (producer, consumer) = rtrb::RingBuffer::new(capacity);
-        Self(producer, consumer)
-    }
-
-    fn capacity(&self) -> usize {
-        self.0.buffer().capacity()
-    }
-
-    fn push(&mut self, slice: &[Word; SLICE_WORDS]) -> bool {
-        self.0
-            .write_chunk_uninit(SLICE_WORDS)
-            .map(|chunk| chunk.fill_from_iter(slice.iter().copied()))
-            .is_ok()
-    }
-
-    fn flush(&mut self) {}
-
-    fn pop(&mut self, buffer: &mut [Word; SLICE_WORDS]) -> usize {
-        let count = self.1.slots().min(SLICE_WORDS);
-        let Ok(chunk) = self.1.read_chunk(count) else {
-            return 0;
-        };
-        let (first, second) = chunk.as_slices();
-        buffer[..first.len()].copy_from_slice(first);
-        buffer[first.len()..count].copy_from_slice(second);
-        chunk.commit_all();
-        count
-    }
 }

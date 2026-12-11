@@ -32,5 +32,9 @@ harness = false
 name = "cache_pollution"
 harness = false
 
+[[bench]]
+name = "cache_pollution_interleaved"
+harness = false
+
 # Not the workspace lints: benchmark code doesn't need docs on every item.
 [lints]

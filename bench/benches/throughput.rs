@@ -2,12 +2,11 @@
 // stream-ring under each policy and for rtrb through the same calls.
 
 use std::hint;
-use std::marker::PhantomData;
-use std::sync::Barrier;
-use std::thread;
 use std::time::Instant;
 use stream_ring::fixed;
 use stream_ring_bench::affinity::{self, Cpu};
+use stream_ring_bench::harness;
+use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
 
 const RING_BYTES: usize = 1 << 16;
 const COUNT: usize = 1 << 25; // u32 words: 128 MiB a round
@@ -198,136 +197,6 @@ fn read_chunks<T: Element>(mut consumer: impl Consumer<T>, stream: Stream<T>) {
         received += count;
     }
     assert_eq!(sum, stream.sum);
-}
-
-// A ring split into the ends the two threads take.
-trait Ring {
-    const NAME: &str;
-    type Producer<T: Element>: Producer<T>;
-    type Consumer<T: Element>: Consumer<T>;
-    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>);
-}
-
-trait Producer<T>: Send {
-    // False when the value doesn't fit.
-    fn push(&mut self, value: T) -> bool;
-    // False when the whole slice doesn't fit.
-    fn push_entire_slice(&mut self, slice: &[T]) -> bool;
-    fn flush(&mut self);
-}
-
-trait Consumer<T>: Send {
-    fn pop(&mut self) -> Option<T>;
-    // Elements popped into the front of `buffer`.
-    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize;
-    // Hands every element in the ring to `read` where it lies, as two slices, then pops them.
-    // Returns how many.
-    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize;
-}
-
-// Non-temporal stores, and non-temporal loads into the buffer. One channel, as rtrb has.
-struct StreamRing<P>(PhantomData<P>);
-
-trait Policy: fixed::Policy + Send {
-    const NAME: &str;
-}
-
-impl Policy for fixed::Visibility {
-    const NAME: &str = "stream-ring<Visibility>";
-}
-
-impl Policy for fixed::Performance {
-    const NAME: &str = "stream-ring<Performance>";
-}
-
-impl<P: Policy> Ring for StreamRing<P> {
-    const NAME: &str = P::NAME;
-    type Producer<T: Element> = fixed::Producer<T, 1, P>;
-    type Consumer<T: Element> = fixed::Consumer<T, 1>;
-
-    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
-        fixed::StreamRing::new(capacity)
-    }
-}
-
-// `Type::method` paths name the inherent methods, which win over these of the same name.
-impl<T: Element, P: Policy> Producer<T> for fixed::Producer<T, 1, P> {
-    fn push(&mut self, value: T) -> bool {
-        fixed::Producer::push(self, [value])
-    }
-
-    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
-        fixed::Producer::push_entire_slice(self, &[slice])
-    }
-
-    fn flush(&mut self) {
-        fixed::Producer::flush(self);
-    }
-}
-
-impl<T: Element> Consumer<T> for fixed::Consumer<T, 1> {
-    fn pop(&mut self) -> Option<T> {
-        fixed::Consumer::pop(self).map(|[v]| v)
-    }
-
-    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
-        fixed::Consumer::pop_partial_slice(self, &mut [buffer])
-    }
-
-    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
-        let slots = self.slots();
-        let chunk = fixed::Consumer::read_chunk(self, slots).unwrap();
-        let (first, second) = chunk.as_slices(0);
-        read(first, second);
-        chunk.commit_all();
-        slots
-    }
-}
-
-// Plain stores, and `copy_from_slice` into the buffer.
-struct Rtrb;
-
-impl Ring for Rtrb {
-    const NAME: &str = "rtrb";
-    type Producer<T: Element> = rtrb::Producer<T>;
-    type Consumer<T: Element> = rtrb::Consumer<T>;
-
-    fn new<T: Element>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
-        rtrb::RingBuffer::new(capacity)
-    }
-}
-
-// `Type::method` paths name the inherent methods, which win over these of the same name.
-impl<T: Element> Producer<T> for rtrb::Producer<T> {
-    fn push(&mut self, value: T) -> bool {
-        rtrb::Producer::push(self, value).is_ok()
-    }
-
-    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
-        rtrb::Producer::push_entire_slice(self, slice).is_ok()
-    }
-
-    // Every push is published already.
-    fn flush(&mut self) {}
-}
-
-impl<T: Element> Consumer<T> for rtrb::Consumer<T> {
-    fn pop(&mut self) -> Option<T> {
-        rtrb::Consumer::pop(self).ok()
-    }
-
-    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
-        rtrb::Consumer::pop_partial_slice(self, buffer).0.len()
-    }
-
-    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
-        let slots = self.slots();
-        let chunk = rtrb::Consumer::read_chunk(self, slots).unwrap();
-        let (first, second) = chunk.as_slices();
-        read(first, second);
-        chunk.commit_all();
-        slots
-    }
 }
 
 enum Line {
@@ -522,29 +391,23 @@ fn block_bytes(name: &str) -> f64 {
 
 // Seconds from the producer's first push to the consumer's last read.
 fn round<'a, R: Ring, T: Element>(
-    [producer_cpu, consumer_cpu]: [Cpu; 2],
+    cpus: [Cpu; 2],
     stream: Stream<'a, T>,
     produce: impl FnOnce(R::Producer<T>, Stream<'a, T>) + Send,
     consume: impl FnOnce(R::Consumer<T>, Stream<'a, T>) + Send,
 ) -> f64 {
-    let (producer, consumer) = R::new::<T>(RING_BYTES / size_of::<T>());
-    let start = &Barrier::new(2);
-    thread::scope(|s| {
-        let producer = s.spawn(move || {
-            producer_cpu.pin();
-            start.wait();
+    let (begin, end) = harness::run(
+        cpus,
+        R::new::<T>(RING_BYTES / size_of::<T>()),
+        |producer| {
             let begin = Instant::now();
             produce(producer, stream);
             begin
-        });
-        let consumer = s.spawn(move || {
-            consumer_cpu.pin();
-            start.wait();
+        },
+        |consumer| {
             consume(consumer, stream);
             Instant::now()
-        });
-        let begin = producer.join().unwrap();
-        let end = consumer.join().unwrap();
-        (end - begin).as_secs_f64()
-    })
+        },
+    );
+    (end - begin).as_secs_f64()
 }

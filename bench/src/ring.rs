@@ -1,0 +1,155 @@
+// The rings the benchmarks compare, through the same calls: stream-ring under each policy, and
+// rtrb.
+
+use std::marker::PhantomData;
+use stream_ring::fixed;
+
+// A ring split into the ends the two threads take.
+pub trait Ring {
+    const NAME: &str;
+    type Producer<T: Copy + Send>: Producer<T>;
+    type Consumer<T: Copy + Send>: Consumer<T>;
+    fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>);
+}
+
+pub trait Producer<T>: Send {
+    // Elements it holds, at least the `capacity` asked for.
+    fn capacity(&self) -> usize;
+    // False when the value doesn't fit.
+    fn push(&mut self, value: T) -> bool;
+    // False when the whole slice doesn't fit.
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool;
+    fn flush(&mut self);
+}
+
+pub trait Consumer<T>: Send {
+    fn pop(&mut self) -> Option<T>;
+    // False, popping nothing, when `buffer` can't be filled.
+    fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool;
+    // Elements popped into the front of `buffer`.
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize;
+    // Hands every element in the ring to `read` where it lies, as two slices, then pops them.
+    // Returns how many.
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize;
+}
+
+// Non-temporal stores, and non-temporal loads into the buffer. One channel, as rtrb has.
+pub struct StreamRing<P>(PhantomData<P>);
+
+pub trait Policy: fixed::Policy + Send {
+    const NAME: &str;
+}
+
+impl Policy for fixed::Visibility {
+    const NAME: &str = "stream-ring<Visibility>";
+}
+
+impl Policy for fixed::Performance {
+    const NAME: &str = "stream-ring<Performance>";
+}
+
+impl<P: Policy> Ring for StreamRing<P> {
+    const NAME: &str = P::NAME;
+    type Producer<T: Copy + Send> = fixed::Producer<T, 1, P>;
+    type Consumer<T: Copy + Send> = fixed::Consumer<T, 1>;
+
+    fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
+        fixed::StreamRing::new(capacity)
+    }
+}
+
+// `Type::method` paths name the inherent methods, which win over these of the same name.
+impl<T: Copy + Send, P: Policy> Producer<T> for fixed::Producer<T, 1, P> {
+    fn capacity(&self) -> usize {
+        fixed::Producer::capacity(self)
+    }
+
+    fn push(&mut self, value: T) -> bool {
+        fixed::Producer::push(self, [value])
+    }
+
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
+        fixed::Producer::push_entire_slice(self, &[slice])
+    }
+
+    fn flush(&mut self) {
+        fixed::Producer::flush(self);
+    }
+}
+
+impl<T: Copy + Send> Consumer<T> for fixed::Consumer<T, 1> {
+    fn pop(&mut self) -> Option<T> {
+        fixed::Consumer::pop(self).map(|[v]| v)
+    }
+
+    fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool {
+        fixed::Consumer::pop_entire_slice(self, &mut [buffer])
+    }
+
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
+        fixed::Consumer::pop_partial_slice(self, &mut [buffer])
+    }
+
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
+        let slots = self.slots();
+        let chunk = fixed::Consumer::read_chunk(self, slots).unwrap();
+        let (first, second) = chunk.as_slices(0);
+        read(first, second);
+        chunk.commit_all();
+        slots
+    }
+}
+
+// Plain stores, and `copy_from_slice` into the buffer.
+pub struct Rtrb;
+
+impl Ring for Rtrb {
+    const NAME: &str = "rtrb";
+    type Producer<T: Copy + Send> = rtrb::Producer<T>;
+    type Consumer<T: Copy + Send> = rtrb::Consumer<T>;
+
+    fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
+        rtrb::RingBuffer::new(capacity)
+    }
+}
+
+// `Type::method` paths name the inherent methods, which win over these of the same name.
+impl<T: Copy + Send> Producer<T> for rtrb::Producer<T> {
+    fn capacity(&self) -> usize {
+        self.buffer().capacity()
+    }
+
+    fn push(&mut self, value: T) -> bool {
+        rtrb::Producer::push(self, value).is_ok()
+    }
+
+    fn push_entire_slice(&mut self, slice: &[T]) -> bool {
+        rtrb::Producer::push_entire_slice(self, slice).is_ok()
+    }
+
+    // Every push is published already.
+    fn flush(&mut self) {}
+}
+
+impl<T: Copy + Send> Consumer<T> for rtrb::Consumer<T> {
+    fn pop(&mut self) -> Option<T> {
+        rtrb::Consumer::pop(self).ok()
+    }
+
+    fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool {
+        rtrb::Consumer::pop_entire_slice(self, buffer).is_ok()
+    }
+
+    fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
+        rtrb::Consumer::pop_partial_slice(self, buffer).0.len()
+    }
+
+    fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
+        let slots = self.slots();
+        let chunk = rtrb::Consumer::read_chunk(self, slots).unwrap();
+        let (first, second) = chunk.as_slices();
+        read(first, second);
+        chunk.commit_all();
+        slots
+    }
+}
