@@ -4,8 +4,9 @@
 //!
 //! 0. Warm-up: an untimed lap over the ring prefaults it. Then read the working set until it's
 //!    cached, then 1 untimed a few times.
-//! 1. Producer: read half the working set in its order and push it into the ring, a word at a time.
-//!    The two halves take turns.
+//! 1. Producer: push half the working set's blocks into the ring in their order, a block at a time
+//!    (a half at most): one slice each, a single push for one-word blocks. The two halves take
+//!    turns.
 //! 2. Repeat 1, timed as a whole, then flush once.
 //!
 //! Meanwhile the consumer pops whole halves and sums them: every two iterations add up to the
@@ -31,14 +32,16 @@ const COLUMNS: [&str; 1] = ["read+stream"];
 const LEGEND: &str = "\
 Each run:
   0. warm-up: prefault the ring, read the working set until it's cached, 1 untimed
-  1. producer: read half the working set in its order and push it into the ring, a word at a
-     time; the two halves take turns
+  1. producer: push half the working set's blocks into the ring in their order, a block at a
+     time (a half at most): one slice each, a single push for one-word blocks; the two halves
+     take turns
   2. repeat 1, then flush once
 Meanwhile the consumer pops whole halves and sums them. The ring holds every push of a run, so
 the producer never waits for the consumer.
 Columns, µs, mean of a run's iterations, median of the rounds:
   read+stream  1
-Blocks: linear runs the read order is cut into. 1 reads in order, one per word is a full shuffle.
+Blocks: equal runs of words, read in a shuffled order. 1 reads the working set straight through,
+one per word is a full shuffle.
 ";
 
 fn main() {
@@ -85,7 +88,7 @@ impl Benchmarks {
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
         let (stream, set) = benchmark::<R>(self.cpus, bytes, r);
-        let name = format!("{mib} MiB, {} blocks / {}", set.blocks, R::NAME);
+        let name = format!("{mib} MiB, {} blocks / {}", set.starts.len(), R::NAME);
         self.working_sets.push(set);
         let us = [stream].map(|seconds| seconds * 1e6);
         match self.lines.iter_mut().find(|line| line.name == name) {
@@ -132,9 +135,10 @@ impl Benchmarks {
 }
 
 // Seconds a stream of half a working set of `bytes` takes, a mean over `ITERATIONS`: the words of
-// one half of `order` read and pushed, the halves taking turns. The ring is flushed once, after
-// them. It holds every push of the run and is prefaulted. The consumer pops halves whole, waiting
-// until one is in, and sums them. The working set is made on the producer's CPU and returned.
+// half its blocks pushed a block at a time (a half at most), the halves taking turns. The ring is
+// flushed once, after them. It holds every push of the run and is prefaulted.
+// The consumer pops halves whole, waiting until one is in, and sums them. The working set is made
+// on the producer's CPU and returned.
 fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet) {
     let half = bytes / size_of::<Word>() / 2;
     let iterations = WARM_UP_ITERATIONS + ITERATIONS;
@@ -148,11 +152,27 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet)
         (producer, consumer),
         |mut producer| {
             let set = WorkingSet::new(bytes, r);
-            let (first, second) = set.order.split_at(half);
-            let halves = [first, second]; // the one iteration `k` streams is `halves[k % 2]`
-            // Untimed reads in `order`, which also read `order` itself, for at least `WARM_UP` and
-            // at least once. A linear read leaves the first read in `order` much slower than the
-            // next one.
+            // Every push is `len` words: a block, or a half when the one block is longer.
+            let len = set.block_len.min(half);
+            let starts: Vec<u32> = set
+                .starts
+                .iter()
+                .flat_map(|&start| (start..).step_by(len).take(set.block_len / len))
+                .collect();
+            // Iteration `k` streams half `k % 2` of them.
+            assert_eq!(starts.len() % 2, 0, "the halves have as many pushes");
+            let (first, second) = starts.split_at(starts.len() / 2);
+            let halves = [first, second];
+            let stream_half = |producer: &mut R::Producer<Word>, k: usize| {
+                let starts = halves[k % 2];
+                if len == 1 {
+                    stream::<true>(producer, &set.words, starts, len);
+                } else {
+                    stream::<false>(producer, &set.words, starts, len);
+                }
+            };
+            // Untimed reads, which also read `starts`, for at least `WARM_UP` and at least once. A
+            // linear read leaves the first read in block order much slower than the next one.
             let warm_up = Instant::now();
             loop {
                 read(&set);
@@ -161,11 +181,11 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet)
                 }
             }
             for k in 0..WARM_UP_ITERATIONS {
-                stream(&mut producer, &set, halves[k % 2]);
+                stream_half(&mut producer, k);
             }
             let start = Instant::now();
             for k in WARM_UP_ITERATIONS..iterations {
-                stream(&mut producer, &set, halves[k % 2]);
+                stream_half(&mut producer, k);
             }
             let streaming = start.elapsed();
             producer.flush();
@@ -187,19 +207,32 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet)
     (streaming, set)
 }
 
-// Reads every word in `order`, checking the sum.
+// Reads every block, in the order of `starts`, checking the sum.
 fn read(set: &WorkingSet) {
-    let sum = set
-        .order
-        .iter()
-        .fold(0, |sum, &i| add_word(sum, &set.words[i as usize]));
+    let sum = set.starts.iter().fold(0, |sum, &start| {
+        let block = &set.words[start as usize..][..set.block_len];
+        block.iter().fold(sum, add_word)
+    });
     assert_eq!(sum, set.sum);
 }
 
-// Pushes the words of `set` that `indices` name, in that order. They all fit.
-fn stream(producer: &mut impl Producer<Word>, set: &WorkingSet, indices: &[u32]) {
-    for &i in indices {
-        assert!(producer.push(set.words[i as usize]));
+// Pushes the `len` words of `words` from each of `starts`, in that order: as a single push with
+// `SINGLE`, which needs `len` to be 1, as a slice without. They all fit.
+fn stream<const SINGLE: bool>(
+    producer: &mut impl Producer<Word>,
+    words: &[Word],
+    starts: &[u32],
+    len: usize,
+) {
+    debug_assert!(!SINGLE || len == 1);
+    for &start in starts {
+        let start = start as usize;
+        let pushed = if SINGLE {
+            producer.push(words[start])
+        } else {
+            producer.push_entire_slice(&words[start..start + len])
+        };
+        assert!(pushed);
     }
 }
 

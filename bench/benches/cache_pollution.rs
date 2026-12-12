@@ -1,5 +1,6 @@
 //! Measures whether stream-ring's non-temporal producer stores actually mitigate store-related
-//! cache pollution, compared with rtrb's plain stores. On one thread, for each working set and ring:
+//! cache pollution, compared with rtrb's plain stores. On one thread, for each working set and
+//! ring:
 //!
 //! 0. Warm-up: read the working set until it's cached.
 //! 1. Read the entire working set, timed.
@@ -30,7 +31,8 @@ Columns, µs, median of the rounds:
   read after    3
   stream        2
   after+stream  3 + 2
-Blocks: linear runs the read order is cut into. 1 reads in order, one per word is a full shuffle.
+Blocks: equal runs of words, read in a shuffled order. 1 reads the working set straight through,
+one per word is a full shuffle.
 ";
 
 #[rustfmt::skip]
@@ -85,7 +87,7 @@ impl Benchmarks {
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
         let (before, after, streaming, set) = benchmark::<R>(bytes, r);
-        let name = format!("{mib} MiB, {} blocks / {}", set.blocks, R::NAME);
+        let name = format!("{mib} MiB, {} blocks / {}", set.starts.len(), R::NAME);
         self.working_sets.push(set);
         let (before_us, after_us, stream_us) = (before * 1e6, after * 1e6, streaming * 1e6);
         let after_stream_us = after_us + stream_us;
@@ -129,8 +131,8 @@ impl Benchmarks {
     }
 }
 
-// Seconds to read a working set of `bytes` in its order, before and after pushing `bytes` into the
-// ring in slices of the same data, and seconds the push takes, flush included. The ring holds
+// Seconds to read a working set of `bytes` block by block, before and after pushing `bytes` into
+// the ring in slices of the same data, and seconds the push takes, flush included. The ring holds
 // `bytes`, so nothing pops during the reads and they see the stores alone. The ring is popped empty
 // after, in slices. The working set is returned.
 fn benchmark<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
@@ -150,8 +152,8 @@ fn benchmark<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     assert_eq!(drain(&mut consumer, lap), sum(lap));
 
     let set = WorkingSet::new(bytes, r);
-    // Untimed reads in `order`, which also read `order` itself, for at least `WARM_UP` and at
-    // least once. A linear read leaves the first read in `order` much slower than the next one.
+    // Untimed reads, which also read `starts`, for at least `WARM_UP` and at least once. A linear
+    // read leaves the first read in block order much slower than the next one.
     let warm_up = Instant::now();
     loop {
         read(&set);
@@ -173,13 +175,13 @@ fn benchmark<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     (before, after, streaming, set)
 }
 
-// Reads every word in `order`. The sum is checked inside, so the reads can't move past a timer read
-// after the call.
+// Reads every block, in the order of `starts`. The sum is checked inside, so the reads can't move
+// past a timer read after the call.
 fn read(set: &WorkingSet) {
-    let sum = set
-        .order
-        .iter()
-        .fold(0, |sum, &i| add_word(sum, &set.words[i as usize]));
+    let sum = set.starts.iter().fold(0, |sum, &start| {
+        let block = &set.words[start as usize..][..set.block_len];
+        block.iter().fold(sum, add_word)
+    });
     assert_eq!(sum, set.sum);
 }
 
