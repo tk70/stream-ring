@@ -1,6 +1,7 @@
-//! Measures whether stream-ring's non-temporal producer stores, under each policy, mitigate cache
-//! pollution when the producer streams from its own working set, compared with rtrb's plain stores.
-//! The producer and the consumer run on cores of their own. For each working set and ring:
+//! Measures whether stream-ring, under each policy, mitigates cache pollution when the producer
+//! streams from its own working set, compared with rtrb: its producer stores are non-temporal, and
+//! its pops keep what they read out of the cache. The producer and the consumer run on cores of
+//! their own, which share the last-level cache. For each working set and ring:
 //!
 //! 0. Warm-up: an untimed lap over the ring prefaults it. Then read the working set until it's
 //!    cached, then 1 untimed a few times.
@@ -9,9 +10,10 @@
 //!    turns.
 //! 2. Repeat 1, timed as a whole, then flush once.
 //!
-//! Meanwhile the consumer pops whole halves and sums them: every two iterations add up to the
-//! working set's sum. The ring holds every push of a run, so the producer never waits for the
-//! consumer.
+//! Meanwhile the consumer waits for each half to be in, then pops it in 8 KiB slices into a buffer
+//! that stays in L1 and sums them: every two iterations add up to the working set's sum. It times
+//! the halves of 2, waits included. The ring holds every push of a run, so the producer never waits
+//! for the consumer.
 
 use std::hint;
 use std::time::{Duration, Instant};
@@ -26,7 +28,8 @@ const ITERATIONS: usize = 32; // timed streams a run
 const WARM_UP_ITERATIONS: usize = 4; // untimed ones before them
 const WARM_UP: Duration = Duration::from_millis(10);
 const SLICE_WORDS: usize = 32; // 1 KiB slices for the prefault lap
-const COLUMNS: [&str; 1] = ["read+stream"];
+const POP_WORDS: usize = 256; // 8 KiB slices the consumer pops a half in, into a buffer in L1
+const COLUMNS: [&str; 2] = ["read+stream", "consumed"];
 
 // Printed before the runs.
 const LEGEND: &str = "\
@@ -36,10 +39,11 @@ Each run:
      time (a half at most): one slice each, a single push for one-word blocks; the two halves
      take turns
   2. repeat 1, then flush once
-Meanwhile the consumer pops whole halves and sums them. The ring holds every push of a run, so
-the producer never waits for the consumer.
+Meanwhile the consumer waits for each half, pops it in 8 KiB slices and sums them. The ring
+holds every push of a run, so the producer never waits for the consumer.
 Columns, µs, mean of a run's iterations, median of the rounds:
   read+stream  1
+  consumed     the consumer popping and summing 1's half, waiting for it included
 Blocks: equal runs of words, read in a shuffled order. 1 reads the working set straight through,
 one per word is a full shuffle.
 ";
@@ -87,10 +91,10 @@ impl Benchmarks {
 
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
-        let (stream, set) = benchmark::<R>(self.cpus, bytes, r);
+        let (stream, consume, set) = benchmark::<R>(self.cpus, bytes, r);
         let name = format!("{mib} MiB, {} blocks / {}", set.starts.len(), R::NAME);
         self.working_sets.push(set);
-        let us = [stream].map(|seconds| seconds * 1e6);
+        let us = [stream, consume].map(|seconds| seconds * 1e6);
         match self.lines.iter_mut().find(|line| line.name == name) {
             Some(line) => {
                 for (column, us) in line.us.iter_mut().zip(us) {
@@ -136,18 +140,20 @@ impl Benchmarks {
 
 // Seconds a stream of half a working set of `bytes` takes, a mean over `ITERATIONS`: the words of
 // half its blocks pushed a block at a time (a half at most), the halves taking turns. The ring is
-// flushed once, after them. It holds every push of the run and is prefaulted.
-// The consumer pops halves whole, waiting until one is in, and sums them. The working set is made
-// on the producer's CPU and returned.
-fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet) {
+// flushed once, after them. It holds every push of the run and is prefaulted. Then seconds the
+// consumer takes for each of those halves, waiting for it included, a mean too: it waits until a
+// half is in, then pops it in `POP_WORDS` slices and sums them. The working set is made on the
+// producer's CPU and returned.
+fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
     let half = bytes / size_of::<Word>() / 2;
     let iterations = WARM_UP_ITERATIONS + ITERATIONS;
     assert_eq!(iterations % 2, 0, "every half is streamed as often");
+    assert_eq!(half % POP_WORDS, 0, "a half is whole slices");
     // Every push of the run fits, so the producer never waits for the consumer.
     let (mut producer, mut consumer) = R::new::<Word>(iterations * half);
     prefault(&mut producer, &mut consumer);
 
-    let ((streaming, set), sum) = harness::run(
+    let ((streaming, set), (sum, consuming)) = harness::run(
         cpus,
         (producer, consumer),
         |mut producer| {
@@ -192,19 +198,30 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, WorkingSet)
             (streaming.as_secs_f64() / ITERATIONS as f64, set)
         },
         |mut consumer| {
-            let mut buffer = vec![Word([0; 4]); half];
-            let mut sum = 0;
-            for _ in 0..iterations {
-                while !consumer.pop_entire_slice(&mut buffer) {
+            let mut buffer = [Word([0; 4]); POP_WORDS];
+            let mut consume_half = |sum| {
+                while consumer.slots() < half {
                     hint::spin_loop();
                 }
-                sum = buffer.iter().fold(sum, add_word);
+                (0..half / POP_WORDS).fold(sum, |sum, _| {
+                    assert!(consumer.pop_entire_slice(&mut buffer));
+                    buffer.iter().fold(sum, add_word)
+                })
+            };
+            let mut sum = 0;
+            for _ in 0..WARM_UP_ITERATIONS {
+                sum = consume_half(sum);
             }
-            sum
+            let start = Instant::now();
+            for _ in WARM_UP_ITERATIONS..iterations {
+                sum = consume_half(sum);
+            }
+            let consuming = start.elapsed();
+            (sum, consuming.as_secs_f64() / ITERATIONS as f64)
         },
     );
     assert_eq!(sum, set.sum.wrapping_mul((iterations / 2) as u64));
-    (streaming, set)
+    (streaming, consuming, set)
 }
 
 // Reads every block, in the order of `starts`, checking the sum.

@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicU64;
 
-pub(crate) use crate::nt::LINE_BYTES;
+pub(crate) const LINE_BYTES: u64 = crate::nt::LINE_BYTES as u64;
 
 #[repr(C, align(128))]
 pub(crate) struct Line(pub(crate) [MaybeUninit<u8>; LINE_BYTES as usize]);

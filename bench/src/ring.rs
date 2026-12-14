@@ -23,6 +23,8 @@ pub trait Producer<T>: Send {
 }
 
 pub trait Consumer<T>: Send {
+    // Elements it can pop now.
+    fn slots(&self) -> usize;
     fn pop(&mut self) -> Option<T>;
     // False, popping nothing, when `buffer` can't be filled.
     fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool;
@@ -33,7 +35,8 @@ pub trait Consumer<T>: Send {
     fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize;
 }
 
-// Non-temporal stores, and non-temporal loads into the buffer. One channel, as rtrb has.
+// Non-temporal stores, and pops that keep what they read out of the cache. One channel, as rtrb
+// has.
 pub struct StreamRing<P>(PhantomData<P>);
 
 pub trait Policy: fixed::Policy + Send {
@@ -78,6 +81,10 @@ impl<T: Copy + Send, P: Policy> Producer<T> for fixed::Producer<T, 1, P> {
 }
 
 impl<T: Copy + Send> Consumer<T> for fixed::Consumer<T, 1> {
+    fn slots(&self) -> usize {
+        fixed::Consumer::slots(self)
+    }
+
     fn pop(&mut self) -> Option<T> {
         fixed::Consumer::pop(self).map(|[v]| v)
     }
@@ -132,6 +139,10 @@ impl<T: Copy + Send> Producer<T> for rtrb::Producer<T> {
 }
 
 impl<T: Copy + Send> Consumer<T> for rtrb::Consumer<T> {
+    fn slots(&self) -> usize {
+        rtrb::Consumer::slots(self)
+    }
+
     fn pop(&mut self) -> Option<T> {
         rtrb::Consumer::pop(self).ok()
     }

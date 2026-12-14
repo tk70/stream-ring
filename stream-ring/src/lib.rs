@@ -1,2 +1,2 @@
 pub mod fixed;
-mod nt;
+pub mod nt;
