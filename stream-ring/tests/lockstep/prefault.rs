@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::slice;
 
-use stream_ring::fixed::{Consumer, Performance, Policy, StreamRing, Visibility};
+use stream_ring::lockstep::{Consumer, Performance, Policy, StreamRing, Visibility};
 
 // The whole ring of `channel`, slot 0 first, as `RawChannel` points at it.
 fn whole_ring<T: Copy, const N: usize>(consumer: &mut Consumer<T, N>, channel: usize) -> Vec<T> {

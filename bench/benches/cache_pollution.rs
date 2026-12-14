@@ -10,7 +10,7 @@
 
 use std::array;
 use std::time::{Duration, Instant};
-use stream_ring::fixed;
+use stream_ring::lockstep;
 use stream_ring_bench::affinity;
 use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
@@ -43,25 +43,25 @@ fn main() {
     println!("{LEGEND}");
     let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
-        bench.run::<StreamRing<fixed::Visibility>>(1.0, 0.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 0.0);
         bench.run::<Rtrb>(1.0, 0.0);
-        bench.run::<StreamRing<fixed::Visibility>>(1.0, 0.5);
+        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 0.5);
         bench.run::<Rtrb>(1.0, 0.5);
-        bench.run::<StreamRing<fixed::Visibility>>(1.0, 1.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 1.0);
         bench.run::<Rtrb>(1.0, 1.0);
 
-        bench.run::<StreamRing<fixed::Visibility>>(4.0, 0.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 0.0);
         bench.run::<Rtrb>(4.0, 0.0);
-        bench.run::<StreamRing<fixed::Visibility>>(4.0, 0.5);
+        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 0.5);
         bench.run::<Rtrb>(4.0, 0.5);
-        bench.run::<StreamRing<fixed::Visibility>>(4.0, 1.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 1.0);
         bench.run::<Rtrb>(4.0, 1.0);
 
-        bench.run::<StreamRing<fixed::Visibility>>(12.0, 0.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 0.0);
         bench.run::<Rtrb>(12.0, 0.0);
-        bench.run::<StreamRing<fixed::Visibility>>(12.0, 0.5);
+        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 0.5);
         bench.run::<Rtrb>(12.0, 0.5);
-        bench.run::<StreamRing<fixed::Visibility>>(12.0, 1.0);
+        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 1.0);
         bench.run::<Rtrb>(12.0, 1.0);
     }
     bench.report();

@@ -1,6 +1,6 @@
 use std::array;
 
-use stream_ring::fixed::{ReadChunk, StreamRing};
+use stream_ring::lockstep::{ReadChunk, StreamRing};
 
 const LINE: usize = 128;
 

@@ -306,24 +306,24 @@ fn join_nt(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [May
 }
 
 /// ```compile_fail,E0080
-/// let (_, mut consumer) = stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// let (_, mut consumer) = stream_ring::lockstep::StreamRing::<[u8; 3], 1>::new(1);
 /// consumer.read_chunk(0).unwrap().as_slices(0);
 /// ```
 /// ```compile_fail,E0080
-/// let (_, mut consumer) = stream_ring::fixed::StreamRing::<[u8; 3], 1>::new(1);
+/// let (_, mut consumer) = stream_ring::lockstep::StreamRing::<[u8; 3], 1>::new(1);
 /// consumer.read_chunk(0).unwrap().as_raw(0);
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::fixed::StreamRing::<[u8; 256], 1>::new(1);
+/// stream_ring::lockstep::StreamRing::<[u8; 256], 1>::new(1);
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::fixed::StreamRing::<(), 1>::new(1);
+/// stream_ring::lockstep::StreamRing::<(), 1>::new(1);
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::fixed::StreamRing::<f32, 0>::new(1);
+/// stream_ring::lockstep::StreamRing::<f32, 0>::new(1);
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::fixed::StreamRing::<[u8; 3], 1>::new_prefaulted(1, [0; 3]);
+/// stream_ring::lockstep::StreamRing::<[u8; 3], 1>::new_prefaulted(1, [0; 3]);
 /// ```
 #[cfg(doctest)]
 pub struct RejectedElements;

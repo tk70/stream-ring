@@ -1,4 +1,4 @@
-use stream_ring::fixed::StreamRing;
+use stream_ring::lockstep::StreamRing;
 
 #[test]
 fn push_pop() {

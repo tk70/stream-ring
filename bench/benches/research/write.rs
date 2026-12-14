@@ -22,7 +22,7 @@ impl Write for Memcpy {
     }
 }
 
-// Like `fixed::Performance`: `head` past the slices before this one, then this one's non-temporal
+// Like `lockstep::Performance`: `head` past the slices before this one, then this one's non-temporal
 // stores, so the fence waits on stores issued a slice ago.
 pub struct NtCursorBefore;
 
@@ -41,7 +41,7 @@ impl Write for NtCursorBefore {
     }
 }
 
-// Like `fixed::Visibility`: this slice's non-temporal stores, then `head` past them, so the fence
+// Like `lockstep::Visibility`: this slice's non-temporal stores, then `head` past them, so the fence
 // waits on all of them.
 pub struct NtCursorAfter;
 

@@ -2,7 +2,7 @@
 // rtrb.
 
 use std::marker::PhantomData;
-use stream_ring::fixed;
+use stream_ring::lockstep;
 
 // A ring split into the ends the two threads take.
 pub trait Ring {
@@ -45,74 +45,74 @@ pub trait Consumer<T>: Send {
 // has.
 pub struct StreamRing<P>(PhantomData<P>);
 
-pub trait Policy: fixed::Policy + Send {
+pub trait Policy: lockstep::Policy + Send {
     const NAME: &str;
 }
 
-impl Policy for fixed::Visibility {
+impl Policy for lockstep::Visibility {
     const NAME: &str = "stream-ring<Visibility>";
 }
 
-impl Policy for fixed::Performance {
+impl Policy for lockstep::Performance {
     const NAME: &str = "stream-ring<Performance>";
 }
 
 impl<P: Policy> Ring for StreamRing<P> {
     const NAME: &str = P::NAME;
-    type Producer<T: Copy + Send> = fixed::Producer<T, 1, P>;
-    type Consumer<T: Copy + Send> = fixed::Consumer<T, 1>;
+    type Producer<T: Copy + Send> = lockstep::Producer<T, 1, P>;
+    type Consumer<T: Copy + Send> = lockstep::Consumer<T, 1>;
 
     fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
-        fixed::StreamRing::new(capacity)
+        lockstep::StreamRing::new(capacity)
     }
 
     fn new_prefaulted<T: Copy + Send>(
         capacity: usize,
         fill: T,
     ) -> (Self::Producer<T>, Self::Consumer<T>) {
-        fixed::StreamRing::new_prefaulted(capacity, fill)
+        lockstep::StreamRing::new_prefaulted(capacity, fill)
     }
 }
 
 // `Type::method` paths name the inherent methods, which win over these of the same name.
-impl<T: Copy + Send, P: Policy> Producer<T> for fixed::Producer<T, 1, P> {
+impl<T: Copy + Send, P: Policy> Producer<T> for lockstep::Producer<T, 1, P> {
     fn capacity(&self) -> usize {
-        fixed::Producer::capacity(self)
+        lockstep::Producer::capacity(self)
     }
 
     fn push(&mut self, value: T) -> bool {
-        fixed::Producer::push(self, [value])
+        lockstep::Producer::push(self, [value])
     }
 
     fn push_entire_slice(&mut self, slice: &[T]) -> bool {
-        fixed::Producer::push_entire_slice(self, &[slice])
+        lockstep::Producer::push_entire_slice(self, &[slice])
     }
 
     fn flush(&mut self) {
-        fixed::Producer::flush(self);
+        lockstep::Producer::flush(self);
     }
 }
 
-impl<T: Copy + Send> Consumer<T> for fixed::Consumer<T, 1> {
+impl<T: Copy + Send> Consumer<T> for lockstep::Consumer<T, 1> {
     fn slots(&self) -> usize {
-        fixed::Consumer::slots(self)
+        lockstep::Consumer::slots(self)
     }
 
     fn pop(&mut self) -> Option<T> {
-        fixed::Consumer::pop(self).map(|[v]| v)
+        lockstep::Consumer::pop(self).map(|[v]| v)
     }
 
     fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool {
-        fixed::Consumer::pop_entire_slice(self, &mut [buffer])
+        lockstep::Consumer::pop_entire_slice(self, &mut [buffer])
     }
 
     fn pop_partial_slice(&mut self, buffer: &mut [T]) -> usize {
-        fixed::Consumer::pop_partial_slice(self, &mut [buffer])
+        lockstep::Consumer::pop_partial_slice(self, &mut [buffer])
     }
 
     fn read_chunk(&mut self, read: impl FnOnce(&[T], &[T])) -> usize {
         let slots = self.slots();
-        let chunk = fixed::Consumer::read_chunk(self, slots).unwrap();
+        let chunk = lockstep::Consumer::read_chunk(self, slots).unwrap();
         let (first, second) = chunk.as_slices(0);
         read(first, second);
         chunk.commit_all();

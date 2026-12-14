@@ -18,7 +18,7 @@
 
 use std::hint;
 use std::time::{Duration, Instant};
-use stream_ring::fixed;
+use stream_ring::lockstep;
 use stream_ring_bench::affinity::{self, Cpu};
 use stream_ring_bench::harness;
 use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
@@ -59,8 +59,8 @@ fn main() {
     for _ in 0..ROUNDS {
         for mib in [1.0, 4.0, 12.0] {
             for r in [0.0, 0.5, 1.0] {
-                bench.run::<StreamRing<fixed::Visibility>>(mib, r);
-                bench.run::<StreamRing<fixed::Performance>>(mib, r);
+                bench.run::<StreamRing<lockstep::Visibility>>(mib, r);
+                bench.run::<StreamRing<lockstep::Performance>>(mib, r);
                 bench.run::<Rtrb>(mib, r);
             }
         }

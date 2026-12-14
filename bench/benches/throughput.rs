@@ -3,7 +3,7 @@
 
 use std::hint;
 use std::time::Instant;
-use stream_ring::fixed;
+use stream_ring::lockstep;
 use stream_ring_bench::affinity::{self, Cpu};
 use stream_ring_bench::harness;
 use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
@@ -23,8 +23,8 @@ fn main() {
 
     let mut bench = Benchmarks::new([producer, consumer]);
     for _ in 0..ROUNDS {
-        suite::<StreamRing<fixed::Visibility>>(&mut bench, words, words_6, words_14);
-        suite::<StreamRing<fixed::Performance>>(&mut bench, words, words_6, words_14);
+        suite::<StreamRing<lockstep::Visibility>>(&mut bench, words, words_6, words_14);
+        suite::<StreamRing<lockstep::Performance>>(&mut bench, words, words_6, words_14);
         suite::<Rtrb>(&mut bench, words, words_6, words_14);
     }
     bench.report();

@@ -1,6 +1,6 @@
 use std::{hint, thread};
 
-use stream_ring::fixed::StreamRing;
+use stream_ring::lockstep::StreamRing;
 
 #[test]
 fn line_sized_elements() {
