@@ -33,17 +33,39 @@ pub(super) fn fence() {
     unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
 }
 
-// Each whole 64 bytes with `load_line_nt`, which needs no alignment here, the tail plainly.
+// Plain loads, each 64-byte line of `src` right after a `PRFM PLDL1STRM` of it, which hints the
+// line is read once. On Apple's M4, `LDNP` measured no different from plain loads, and the hint
+// made the producer on another core about a fifth faster (bench research/streaming_strategy.rs).
+//
+// The hints follow `src`'s lines, not 64-byte steps from `src`: from an unaligned `src` each step
+// reaches into the next line, which its plain loads would bring in ahead of that line's hint. They
+// stay inside the copy, since past it are bytes the producer may still be writing. Apple's
+// 128-byte lines get two each.
 #[inline]
 pub(super) unsafe fn load_bytes(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
-    while len >= CACHE_LINE_BYTES {
+    // Bytes before `src`'s first line boundary, or all of them if the copy ends first.
+    let head = (src.addr().wrapping_neg() % CACHE_LINE_BYTES).min(len);
+    if head > 0 {
+        prefetch_nt(src);
         unsafe {
-            load_line_nt(dst, src);
+            ptr::copy_nonoverlapping(src, dst, head);
+            (dst, src) = (dst.add(head), src.add(head));
+        }
+        len -= head;
+    }
+    // `src` is on a line boundary now, or nothing is left.
+    for _ in 0..len / CACHE_LINE_BYTES {
+        prefetch_nt(src);
+        unsafe {
+            copy_line(dst, src);
             (dst, src) = (dst.add(CACHE_LINE_BYTES), src.add(CACHE_LINE_BYTES));
         }
-        len -= CACHE_LINE_BYTES;
     }
-    unsafe { ptr::copy_nonoverlapping(src, dst, len) };
+    let tail = len % CACHE_LINE_BYTES;
+    if tail > 0 {
+        prefetch_nt(src);
+        unsafe { ptr::copy_nonoverlapping(src, dst, tail) };
+    }
 }
 
 #[inline(always)]

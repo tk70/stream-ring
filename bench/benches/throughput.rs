@@ -399,12 +399,14 @@ fn round<'a, R: Ring, T: Element>(
     let (begin, end) = harness::run(
         cpus,
         R::new::<T>(RING_BYTES / size_of::<T>()),
-        |producer| {
+        |producer, start| {
+            start.wait();
             let begin = Instant::now();
             produce(producer, stream);
             begin
         },
-        |consumer| {
+        |consumer, start| {
+            start.wait();
             consume(consumer, stream);
             Instant::now()
         },

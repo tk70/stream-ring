@@ -156,7 +156,7 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         self.raw.is_abandoned()
     }
 
-    // The caller checked `slots`, whose Acquire load of `head` orders the non-temporal loads.
+    // The caller checked `slots`, whose Acquire load of `head` orders `join_nt`'s loads.
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
         let bytes = count as u64 * Self::ELEM_BYTES;
         for (channel, out) in output.iter_mut().enumerate() {
@@ -259,7 +259,7 @@ fn join(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeU
     out_second.copy_from_slice(second);
 }
 
-// `join` with non-temporal loads from the ring: the consumer reads these bytes once, so they
+// `join` reading the ring with `nt::load_bytes`: the consumer reads these bytes once, so they
 // shouldn't push its own data out of the cache. Only after an Acquire load of `head`.
 fn join_nt(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeUninit<u8>]) {
     let (out_first, out_second) = out.split_at_mut(first.len());

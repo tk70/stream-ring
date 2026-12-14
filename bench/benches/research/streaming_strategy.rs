@@ -12,11 +12,12 @@ use std::alloc::{self, Layout};
 use std::hint;
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use stream_ring::nt;
 use stream_ring_bench::affinity::{self, Cpu};
+use stream_ring_bench::harness::Start;
 use stream_ring_bench::working_set::{WorkingSet, add_word};
 
 mod read;
@@ -25,7 +26,7 @@ mod write;
 
 use report::{METRICS, Run};
 
-const RING_BYTES: usize = 1 << 30;
+const RING_BYTES: usize = 1 << 32;
 const SLICE: usize = 8 << 10;
 const ALIGN: usize = nt::LINE_BYTES; // of the ring, and so of every slice in it
 const ROUNDS: usize = 10;
@@ -320,27 +321,3 @@ impl Slice {
 #[derive(Default)]
 #[repr(align(128))]
 struct Head(AtomicUsize);
-
-// Starts the two threads together without the OS: each says it's ready, then spins until the main
-// thread, which spins until both are, says go.
-#[derive(Default)]
-struct Start {
-    ready: AtomicUsize,
-    go: AtomicBool,
-}
-
-impl Start {
-    fn wait(&self) {
-        self.ready.fetch_add(1, Ordering::Release);
-        while !self.go.load(Ordering::Acquire) {
-            hint::spin_loop();
-        }
-    }
-
-    fn go(&self) {
-        while self.ready.load(Ordering::Acquire) < 2 {
-            hint::spin_loop();
-        }
-        self.go.store(true, Ordering::Release);
-    }
-}

@@ -4,16 +4,17 @@
 //! their own, which share the last-level cache. For each working set and ring:
 //!
 //! 0. Warm-up: an untimed lap over the ring prefaults it. Then read the working set until it's
-//!    cached, then 1 untimed a few times.
+//!    cached, then 1 untimed a few times, the consumer popping those halves as it does in 2. Then
+//!    both threads wait on a spin barrier, which the main thread opens for the two at once.
 //! 1. Producer: push half the working set's blocks into the ring in their order, a block at a time
 //!    (a half at most): one slice each, a single push for one-word blocks. The two halves take
 //!    turns.
-//! 2. Repeat 1, timed as a whole, then flush once.
+//! 2. Repeat 1, timed as a whole from the barrier, then flush once.
 //!
 //! Meanwhile the consumer waits for each half to be in, then pops it in 8 KiB slices into a buffer
 //! that stays in L1 and sums them: every two iterations add up to the working set's sum. It times
-//! the halves of 2, waits included. The ring holds every push of a run, so the producer never waits
-//! for the consumer.
+//! the halves of 2 from the barrier, waits included. The ring holds every push of a run, so the
+//! producer never waits for the consumer.
 
 use std::hint;
 use std::time::{Duration, Instant};
@@ -34,7 +35,8 @@ const COLUMNS: [&str; 2] = ["read+stream", "consumed"];
 // Printed before the runs.
 const LEGEND: &str = "\
 Each run:
-  0. warm-up: prefault the ring, read the working set until it's cached, 1 untimed
+  0. warm-up: prefault the ring, read the working set until it's cached, 1 untimed, the
+     consumer popping those halves; then both wait on a spin barrier and start 2 together
   1. producer: push half the working set's blocks into the ring in their order, a block at a
      time (a half at most): one slice each, a single push for one-word blocks; the two halves
      take turns
@@ -142,7 +144,8 @@ impl Benchmarks {
 // half its blocks pushed a block at a time (a half at most), the halves taking turns. The ring is
 // flushed once, after them. It holds every push of the run and is prefaulted. Then seconds the
 // consumer takes for each of those halves, waiting for it included, a mean too: it waits until a
-// half is in, then pops it in `POP_WORDS` slices and sums them. The working set is made on the
+// half is in, then pops it in `POP_WORDS` slices and sums them. Both are timed from the barrier the
+// two threads meet at once their warm-up halves are through. The working set is made on the
 // producer's CPU and returned.
 fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
     let half = bytes / size_of::<Word>() / 2;
@@ -156,7 +159,7 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
     let ((streaming, set), (sum, consuming)) = harness::run(
         cpus,
         (producer, consumer),
-        |mut producer| {
+        |mut producer, start| {
             let set = WorkingSet::new(bytes, r);
             // Every push is `len` words: a block, or a half when the one block is longer.
             let len = set.block_len.min(half);
@@ -189,15 +192,19 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
             for k in 0..WARM_UP_ITERATIONS {
                 stream_half(&mut producer, k);
             }
-            let start = Instant::now();
+            // The last warm-up half, all of it: a policy may hold back the last push until the
+            // next, and the consumer waits for the whole half before the barrier.
+            producer.flush();
+            start.wait();
+            let begin = Instant::now();
             for k in WARM_UP_ITERATIONS..iterations {
                 stream_half(&mut producer, k);
             }
-            let streaming = start.elapsed();
+            let streaming = begin.elapsed();
             producer.flush();
             (streaming.as_secs_f64() / ITERATIONS as f64, set)
         },
-        |mut consumer| {
+        |mut consumer, start| {
             let mut buffer = [Word([0; 4]); POP_WORDS];
             let mut consume_half = |sum| {
                 while consumer.slots() < half {
@@ -212,11 +219,12 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
             for _ in 0..WARM_UP_ITERATIONS {
                 sum = consume_half(sum);
             }
-            let start = Instant::now();
+            start.wait();
+            let begin = Instant::now();
             for _ in WARM_UP_ITERATIONS..iterations {
                 sum = consume_half(sum);
             }
-            let consuming = start.elapsed();
+            let consuming = begin.elapsed();
             (sum, consuming.as_secs_f64() / ITERATIONS as f64)
         },
     );

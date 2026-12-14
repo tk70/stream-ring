@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | [`store_line`] | `MOVNTDQ`, the widest the build enables | `STNP` | plain stores |
 //! | [`fence`] | `SFENCE` | `DMB ISHST` | nothing |
-//! | [`load_bytes`] | plain loads, then `CLFLUSHOPT` if the CPU has it | `LDNP` | plain loads |
+//! | [`load_bytes`] | plain loads, then `CLFLUSHOPT` if the CPU has it | plain loads, each line after `PRFM PLDL1STRM` | plain loads |
 //! | [`copy_line`] | plain loads | plain loads | plain loads |
 //! | [`load_line_nt`] | `MOVNTDQA` in SSE4.1 builds, else plain loads | `LDNP` | plain loads |
 //! | [`prefetch_nt`] | `PREFETCHNTA` | `PRFM PLDL1STRM` | nothing |
@@ -52,9 +52,9 @@ pub fn fence() {
 ///
 /// On x86_64, plain loads, and with `CLFLUSHOPT` (see [`can_flush`]) each line the copy reads to
 /// its end is evicted once the copy is done. A line the copy ends inside stays, for the copy that
-/// reads the rest of it. On aarch64, non-temporal loads (`LDNP`), except for a tail
-/// under 64 bytes. `LDNP` drops the ordering an address dependency gives: an Acquire load must
-/// order these reads after the store that published `src`.
+/// reads the rest of it. On aarch64, plain loads, each [`CACHE_LINE_BYTES`] line of `src`, aligned
+/// or not, right after a `PRFM PLDL1STRM` of it, which hints the line is read once. No hint
+/// reaches past the bytes copied.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of `len` bytes, and they don't overlap.
