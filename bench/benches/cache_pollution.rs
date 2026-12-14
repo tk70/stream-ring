@@ -142,14 +142,9 @@ fn benchmark<R: Ring>(bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     let slice_sum = slice.iter().fold(0, add_word);
     let sum = |words: usize| slice_sum.wrapping_mul((words / SLICE_WORDS) as u64);
 
-    // One untimed lap over the whole ring, which can be longer than `n` words, before the working
-    // set is made. It prefaults the ring and brings it back to its start, so the timed push writes
-    // the same first `n` words of either ring.
-    let (mut producer, mut consumer) = R::new(n);
-    let lap = producer.capacity();
-    assert_eq!(lap % SLICE_WORDS, 0);
-    stream(&mut producer, &slice, lap);
-    assert_eq!(drain(&mut consumer, lap), sum(lap));
+    // Prefaulted through its whole length, which can be longer than `n` words, before the working
+    // set is made. The timed push writes the same first `n` words of either ring.
+    let (mut producer, mut consumer) = R::new_prefaulted(n, Word([0; 4]));
 
     let set = WorkingSet::new(bytes, r);
     // Untimed reads, which also read `starts`, for at least `WARM_UP` and at least once. A linear

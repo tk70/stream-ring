@@ -25,10 +25,32 @@ pub struct StreamRing<T: Copy, const N: usize, P: Policy = Visibility>(PhantomDa
 impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
     #[allow(clippy::new_ret_no_self)]
     pub fn new(capacity: usize) -> (Producer<T, N, P>, Consumer<T, N>) {
+        Self::split(Self::shared(capacity))
+    }
+
+    /// Like [`new`](Self::new), and first writes `fill` to every slot of every channel, so the
+    /// producer never faults a page in. The ring is still empty: nothing is pushed.
+    ///
+    /// Each slot holds `fill` until the producer overwrites it, so the whole ring a
+    /// [`RawChannel`] points at is initialized, not only its chunk. The stores are non-temporal:
+    /// the rings don't end up in the cache. `T` must be a power of two in size, as for
+    /// [`ReadChunk::as_raw`]: other elements have no fixed slots in the ring.
+    pub fn new_prefaulted(capacity: usize, fill: T) -> (Producer<T, N, P>, Consumer<T, N>) {
+        const { assert!(size_of::<T>().is_power_of_two()) };
+        let mut shared = Self::shared(capacity);
+        shared.fill(&line_of(fill));
+        Self::split(shared)
+    }
+
+    fn shared(capacity: usize) -> shared::Shared<N> {
         let bytes = (capacity as u64)
             .checked_mul(Producer::<T, N, P>::ELEM_BYTES)
             .expect("capacity overflow");
-        let shared = Arc::new(shared::Shared::new(bytes));
+        shared::Shared::new(bytes)
+    }
+
+    fn split(shared: shared::Shared<N>) -> (Producer<T, N, P>, Consumer<T, N>) {
+        let shared = Arc::new(shared);
         let producer = Producer {
             raw: raw_producer::Producer::new(shared.clone()),
             _t: PhantomData,
@@ -234,6 +256,18 @@ pub struct RawChannel<'a, T> {
     _chunk: PhantomData<&'a [T]>,
 }
 
+// A line of `fill`s, back to back. Only for power-of-two `T` at most a line, which tile it.
+fn line_of<T: Copy>(fill: T) -> shared::Line {
+    let mut line = shared::Line::UNINIT;
+    let slots = line.0.as_mut_ptr().cast::<T>();
+    for i in 0..shared::LINE_BYTES as usize / size_of::<T>() {
+        // SAFETY: inside the line, and aligned: the line is, and `i * size_of::<T>()` is a
+        // multiple of `T`'s alignment.
+        unsafe { slots.add(i).write(fill) };
+    }
+    line
+}
+
 fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
     let len = lens[0];
     assert!(
@@ -287,6 +321,9 @@ fn join_nt(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [May
 /// ```
 /// ```compile_fail,E0080
 /// stream_ring::fixed::StreamRing::<f32, 0>::new(1);
+/// ```
+/// ```compile_fail,E0080
+/// stream_ring::fixed::StreamRing::<[u8; 3], 1>::new_prefaulted(1, [0; 3]);
 /// ```
 #[cfg(doctest)]
 pub struct RejectedElements;

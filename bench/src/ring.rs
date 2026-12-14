@@ -10,6 +10,12 @@ pub trait Ring {
     type Producer<T: Copy + Send>: Producer<T>;
     type Consumer<T: Copy + Send>: Consumer<T>;
     fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>);
+    // `new` with its buffer written through, so timed pushes fault no page in. Empty, and the
+    // next push goes to the start of the buffer.
+    fn new_prefaulted<T: Copy + Send>(
+        capacity: usize,
+        fill: T,
+    ) -> (Self::Producer<T>, Self::Consumer<T>);
 }
 
 pub trait Producer<T>: Send {
@@ -58,6 +64,13 @@ impl<P: Policy> Ring for StreamRing<P> {
 
     fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
         fixed::StreamRing::new(capacity)
+    }
+
+    fn new_prefaulted<T: Copy + Send>(
+        capacity: usize,
+        fill: T,
+    ) -> (Self::Producer<T>, Self::Consumer<T>) {
+        fixed::StreamRing::new_prefaulted(capacity, fill)
     }
 }
 
@@ -117,6 +130,22 @@ impl Ring for Rtrb {
 
     fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
         rtrb::RingBuffer::new(capacity)
+    }
+
+    // rtrb writes its buffer only for pushes: one lap of `fill`, popped unread, which leaves it
+    // empty with both ends back at the start.
+    fn new_prefaulted<T: Copy + Send>(
+        capacity: usize,
+        fill: T,
+    ) -> (Self::Producer<T>, Self::Consumer<T>) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(capacity);
+        let written = producer
+            .write_chunk_uninit(capacity)
+            .unwrap()
+            .fill_from_iter(std::iter::repeat(fill));
+        assert_eq!(written, capacity);
+        consumer.read_chunk(capacity).unwrap().commit_all();
+        (producer, consumer)
     }
 }
 

@@ -3,9 +3,9 @@
 //! its pops keep what they read out of the cache. The producer and the consumer run on cores of
 //! their own, which share the last-level cache. For each working set and ring:
 //!
-//! 0. Warm-up: an untimed lap over the ring prefaults it. Then read the working set until it's
-//!    cached, then 1 untimed a few times, the consumer popping those halves as it does in 2. Then
-//!    both threads wait on a spin barrier, which the main thread opens for the two at once.
+//! 0. Warm-up: the ring is made prefaulted. Then read the working set until it's cached, then 1
+//!    untimed a few times, the consumer popping those halves as it does in 2. Then both threads
+//!    wait on a spin barrier, which the main thread opens for the two at once.
 //! 1. Producer: push half the working set's blocks into the ring in their order, a block at a time
 //!    (a half at most): one slice each, a single push for one-word blocks. The two halves take
 //!    turns.
@@ -28,7 +28,6 @@ const ROUNDS: usize = 10;
 const ITERATIONS: usize = 32; // timed streams a run
 const WARM_UP_ITERATIONS: usize = 4; // untimed ones before them
 const WARM_UP: Duration = Duration::from_millis(10);
-const SLICE_WORDS: usize = 32; // 1 KiB slices for the prefault lap
 const POP_WORDS: usize = 256; // 8 KiB slices the consumer pops a half in, into a buffer in L1
 const COLUMNS: [&str; 2] = ["read+stream", "consumed"];
 
@@ -153,8 +152,7 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
     assert_eq!(iterations % 2, 0, "every half is streamed as often");
     assert_eq!(half % POP_WORDS, 0, "a half is whole slices");
     // Every push of the run fits, so the producer never waits for the consumer.
-    let (mut producer, mut consumer) = R::new::<Word>(iterations * half);
-    prefault(&mut producer, &mut consumer);
+    let (producer, consumer) = R::new_prefaulted(iterations * half, Word([0; 4]));
 
     let ((streaming, set), (sum, consuming)) = harness::run(
         cpus,
@@ -258,20 +256,5 @@ fn stream<const SINGLE: bool>(
             producer.push_entire_slice(&words[start..start + len])
         };
         assert!(pushed);
-    }
-}
-
-// Fills the ring, then pops it empty, in slices. This faults its pages in before the timed pushes
-// and brings it back to its start.
-fn prefault(producer: &mut impl Producer<Word>, consumer: &mut impl Consumer<Word>) {
-    let lap = producer.capacity();
-    assert_eq!(lap % SLICE_WORDS, 0);
-    let mut slice = [Word([0; 4]); SLICE_WORDS];
-    for _ in 0..lap / SLICE_WORDS {
-        assert!(producer.push_entire_slice(&slice));
-    }
-    producer.flush();
-    for _ in 0..lap / SLICE_WORDS {
-        assert!(consumer.pop_entire_slice(&mut slice));
     }
 }

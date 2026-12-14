@@ -2,6 +2,8 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicU64;
 
+use crate::nt;
+
 pub(crate) const LINE_BYTES: u64 = crate::nt::LINE_BYTES as u64;
 
 #[repr(C, align(128))]
@@ -43,6 +45,22 @@ impl<const N: usize> Shared<N> {
     /// Ring length in bytes.
     pub(crate) fn capacity(&self) -> u64 {
         self.mask + 1
+    }
+
+    /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault
+    /// the pages in, and leave the rings out of the cache.
+    pub(crate) fn fill(&mut self, line: &Line) {
+        for ring in &mut self.rings {
+            for dst in ring.iter_mut() {
+                // SAFETY: both are whole `Line`s, so aligned to `LINE_BYTES`, and `&mut self`
+                // rules out any other access to `dst`.
+                unsafe {
+                    nt::store_line(dst.get_mut().0.as_mut_ptr().cast(), line.0.as_ptr().cast())
+                };
+            }
+        }
+        // Orders the non-temporal stores before whatever hands the ends to other threads.
+        nt::fence();
     }
 }
 
