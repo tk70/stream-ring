@@ -5,3 +5,8 @@ pub mod independent;
 /// element holds one value per channel.
 pub mod lockstep;
 pub mod nt;
+
+mod abandoned;
+mod line;
+mod ring;
+mod writer;

@@ -5,19 +5,18 @@ mod shared;
 
 use core::array;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
 use core::slice;
 use std::sync::Arc;
 
-use crate::nt;
+use crate::line::{self, line_of};
+use crate::ring::{self, elements};
 
+pub use crate::ring::RawChannel;
 pub use policy::{Performance, Policy, Visibility};
 
 const fn elem_bytes<T, const N: usize>() -> u64 {
     assert!(N > 0);
-    let size = size_of::<T>() as u64;
-    assert!(size > 0 && size <= shared::LINE_BYTES);
-    size
+    line::elem_bytes::<T>()
 }
 
 pub struct StreamRing<T: Copy, const N: usize, P: Policy = Visibility>(PhantomData<(T, P)>);
@@ -178,25 +177,20 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         self.raw.is_abandoned()
     }
 
-    // The caller checked `slots`, whose Acquire load of `head` orders `join_nt`'s loads.
+    // The caller checked `slots`, whose Acquire load of `head` orders the reads.
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
-        let bytes = count as u64 * Self::ELEM_BYTES;
+        let tail = self.raw.tail();
         for (channel, out) in output.iter_mut().enumerate() {
-            let (first, second) = self.raw.slices(channel, bytes);
-            join_nt(first, second, bytes_mut(&mut out[..count]));
+            // SAFETY: published, and only the producer writes, past `head`.
+            unsafe { ring::read_into(self.raw.ring(channel), tail, &mut out[..count]) };
         }
         self.release(count);
     }
 
+    // The caller checked `slots`.
     fn element(&self, channel: usize) -> T {
-        let (first, second) = self.raw.slices(channel, Self::ELEM_BYTES);
-        // Power-of-two elements never straddle the ring end. The size check folds at compile time.
-        if Self::ELEM_BYTES.is_power_of_two() || second.is_empty() {
-            return elements(first)[0];
-        }
-        let mut value = MaybeUninit::uninit();
-        join(first, second, bytes_mut(slice::from_mut(&mut value)));
-        unsafe { value.assume_init() }
+        // SAFETY: published, and only the producer writes, past `head`.
+        unsafe { ring::read_element(self.raw.ring(channel), self.raw.tail()) }
     }
 
     fn release(&mut self, count: usize) {
@@ -213,20 +207,16 @@ impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
     pub fn as_slices(&self, channel: usize) -> (&[T], &[T]) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let bytes = self.len as u64 * Consumer::<T, N>::ELEM_BYTES;
-        let (first, second) = self.consumer.raw.slices(channel, bytes);
+        let raw = &self.consumer.raw;
+        // SAFETY: the chunk was published, and borrows the consumer, so it isn't released.
+        let (first, second) = unsafe { raw.ring(channel).slices(raw.tail(), bytes) };
         (elements(first), elements(second))
     }
 
     pub fn as_raw(&self, channel: usize) -> RawChannel<'_, T> {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let raw = &self.consumer.raw;
-        RawChannel {
-            ring: raw.ring(channel).cast(),
-            mask: (raw.mask() / Consumer::<T, N>::ELEM_BYTES) as usize,
-            start: (raw.start() / Consumer::<T, N>::ELEM_BYTES) as usize,
-            len: self.len,
-            _chunk: PhantomData,
-        }
+        RawChannel::new(raw.ring(channel), raw.tail(), self.len)
     }
 
     pub fn len(&self) -> usize {
@@ -247,27 +237,6 @@ impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
     }
 }
 
-// Element `i` of the chunk is at `ring[(start + i) & mask]`, for `i < len`.
-pub struct RawChannel<'a, T> {
-    pub ring: *const T,
-    pub mask: usize,
-    pub start: usize,
-    pub len: usize,
-    _chunk: PhantomData<&'a [T]>,
-}
-
-// A line of `fill`s, back to back. Only for power-of-two `T` at most a line, which tile it.
-fn line_of<T: Copy>(fill: T) -> shared::Line {
-    let mut line = shared::Line::UNINIT;
-    let slots = line.0.as_mut_ptr().cast::<T>();
-    for i in 0..shared::LINE_BYTES as usize / size_of::<T>() {
-        // SAFETY: inside the line, and aligned: the line is, and `i * size_of::<T>()` is a
-        // multiple of `T`'s alignment.
-        unsafe { slots.add(i).write(fill) };
-    }
-    line
-}
-
 fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
     let len = lens[0];
     assert!(
@@ -275,34 +244,6 @@ fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
         "channels must have equal lengths"
     );
     len
-}
-
-// Only for ring bytes the producer published: whole, aligned elements.
-fn elements<T>(bytes: &[MaybeUninit<u8>]) -> &[T] {
-    unsafe { slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len() / size_of::<T>()) }
-}
-
-// Only for writing ring bytes the producer published: whole elements.
-fn bytes_mut<T>(elements: &mut [T]) -> &mut [MaybeUninit<u8>] {
-    unsafe { slice::from_raw_parts_mut(elements.as_mut_ptr().cast(), size_of_val(elements)) }
-}
-
-fn join(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeUninit<u8>]) {
-    let (out_first, out_second) = out.split_at_mut(first.len());
-    out_first.copy_from_slice(first);
-    out_second.copy_from_slice(second);
-}
-
-// `join` reading the ring with `nt::load_bytes`: the consumer reads these bytes once, so they
-// shouldn't push its own data out of the cache. Only after an Acquire load of `head`.
-fn join_nt(first: &[MaybeUninit<u8>], second: &[MaybeUninit<u8>], out: &mut [MaybeUninit<u8>]) {
-    let (out_first, out_second) = out.split_at_mut(first.len());
-    assert_eq!(out_second.len(), second.len());
-    // SAFETY: each source has the length of its destination, and the ring never overlaps `out`.
-    unsafe {
-        nt::load_bytes(out_first.as_mut_ptr().cast(), first.as_ptr().cast(), first.len());
-        nt::load_bytes(out_second.as_mut_ptr().cast(), second.as_ptr().cast(), second.len());
-    }
 }
 
 /// ```compile_fail,E0080

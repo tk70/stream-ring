@@ -1,12 +1,13 @@
-use super::raw_producer::Producer;
+use super::shared::Shared;
 
 /// When pushed elements become visible to the consumer. Chosen at compile time.
-pub trait Policy: Sized {
-    /// Before a push's non-temporal stores.
-    fn before_emit<const N: usize>(_producer: &Producer<N, Self>) {}
+pub trait Policy {
+    /// Before a push's non-temporal stores. `written` is the end of the bytes already in the
+    /// rings.
+    fn before_emit<const N: usize>(_shared: &Shared<N>, _written: u64) {}
 
-    /// After a push has written to the ring.
-    fn after_push<const N: usize>(_producer: &Producer<N, Self>) {}
+    /// After a push has written to the rings. `written` is the end of the bytes in them now.
+    fn after_push<const N: usize>(_shared: &Shared<N>, _written: u64) {}
 }
 
 /// Every push is visible once it returns, apart from bytes staged until `flush`.
@@ -16,8 +17,8 @@ pub trait Policy: Sized {
 pub struct Visibility;
 
 impl Policy for Visibility {
-    fn after_push<const N: usize>(producer: &Producer<N, Self>) {
-        producer.publish();
+    fn after_push<const N: usize>(shared: &Shared<N>, written: u64) {
+        shared.publish(written);
     }
 }
 
@@ -29,7 +30,7 @@ impl Policy for Visibility {
 pub struct Performance;
 
 impl Policy for Performance {
-    fn before_emit<const N: usize>(producer: &Producer<N, Self>) {
-        producer.publish();
+    fn before_emit<const N: usize>(shared: &Shared<N>, written: u64) {
+        shared.publish(written);
     }
 }
