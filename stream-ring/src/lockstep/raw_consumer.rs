@@ -3,15 +3,19 @@ use std::sync::Arc;
 
 use super::shared::Shared;
 use crate::abandoned;
-use crate::ring::Ring;
+use crate::ring::RingPtr;
 
 pub(crate) struct Consumer<const N: usize> {
+    rings: [RingPtr; N],
     shared: Arc<Shared<N>>,
 }
 
 impl<const N: usize> Consumer<N> {
     pub(crate) fn new(shared: Arc<Shared<N>>) -> Self {
-        Self { shared }
+        Self {
+            rings: shared.ring_ptrs(),
+            shared,
+        }
     }
 
     /// Bytes published and not yet released.
@@ -25,12 +29,13 @@ impl<const N: usize> Consumer<N> {
         self.shared.tail.0.load(Ordering::Relaxed) // Relaxed because only consumer writes this
     }
 
-    pub(crate) fn ring(&self, channel: usize) -> &Ring {
-        &self.shared.rings[channel]
+    /// Valid while `self` lives.
+    pub(crate) fn ring(&self, channel: usize) -> &RingPtr {
+        &self.rings[channel]
     }
 
     pub(crate) fn capacity(&self) -> u64 {
-        self.shared.capacity()
+        self.rings[0].capacity()
     }
 
     pub(crate) fn is_abandoned(&self) -> bool {

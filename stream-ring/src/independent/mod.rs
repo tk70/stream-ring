@@ -6,8 +6,8 @@ use core::marker::PhantomData;
 use core::slice;
 use std::sync::Arc;
 
-use crate::line::{elem_bytes, line_of};
-use crate::ring::{self, elements};
+use crate::line::{LINE_BYTES, elem_bytes, line_of};
+use crate::ring::{self, RingPtr, elements};
 
 pub use crate::ring::RawChannel;
 
@@ -21,7 +21,12 @@ pub struct StreamRing<T: Copy>(PhantomData<T>);
 
 impl<T: Copy> StreamRing<T> {
     /// One channel for each of `capacities`, holding at least that many elements: its bytes are
-    /// rounded up to a power of two, at least a line.
+    /// rounded up to a power of two.
+    ///
+    /// # Panics
+    /// When a channel would take a line (128 bytes) or less. Up to a line less one byte stays
+    /// staged until a [`flush`](Producer::flush), holding room the consumer can't free: in a ring
+    /// of one line, pushes published with [`release`](Producer::release) alone would stall.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(capacities: &[usize]) -> (Producer<T>, Consumer<T>) {
         Self::split(Self::shared(capacities))
@@ -44,9 +49,14 @@ impl<T: Copy> StreamRing<T> {
     fn shared(capacities: &[usize]) -> shared::Shared {
         let elem = Producer::<T>::ELEM_BYTES;
         let bytes = capacities.iter().map(|&capacity| {
-            (capacity as u64)
+            let bytes = (capacity as u64)
                 .checked_mul(elem)
-                .expect("capacity overflow")
+                .expect("capacity overflow");
+            assert!(
+                bytes > LINE_BYTES,
+                "a channel must take more than one line ({LINE_BYTES} bytes)"
+            );
+            bytes
         });
         shared::Shared::new(bytes)
     }
@@ -86,6 +96,10 @@ impl<T: Copy> Producer<T> {
     }
 
     /// Pushes all of `input` to `channel`. False, pushing nothing, when it doesn't all fit.
+    ///
+    /// Staged bytes, up to a line less one, hold room until a [`flush`](Self::flush). With
+    /// [`release`](Self::release) alone, a push that needs more than the rest of the ring can keep
+    /// failing however much the consumer pops.
     pub fn push_entire_slice(&mut self, channel: usize, input: &[T]) -> bool {
         // SAFETY: `input` has `input.len()` elements.
         unsafe { self.raw.push(channel, input.as_ptr(), input.len()) }
@@ -102,10 +116,11 @@ impl<T: Copy> Producer<T> {
         count
     }
 
-    /// Makes what was pushed to every channel visible to the consumer, behind a single fence.
+    /// Makes what was pushed to the channels visible to the consumer, behind a single fence.
     ///
-    /// A channel's last bytes, short of a whole line, stay staged with the producer: the consumer
-    /// sees them once later pushes complete the line, or at [`flush`](Self::flush).
+    /// Bytes that start a new line stay staged with the producer: the consumer sees them once
+    /// later pushes fill the line, or at [`flush`](Self::flush). After a flush has made part of a
+    /// line visible, pushes into the rest of that line are published as they come.
     pub fn release(&mut self) {
         self.raw.release();
     }
@@ -160,40 +175,47 @@ impl<T: Copy> Consumer<T> {
 
     /// The oldest element of `channel`, if there is one, left in place.
     pub fn peek(&mut self, channel: usize) -> Option<T> {
-        if self.raw.available_for(channel, Self::ELEM_BYTES) < Self::ELEM_BYTES {
+        let view = self.raw.view(channel, Self::ELEM_BYTES);
+        if view.available < Self::ELEM_BYTES {
             return None;
         }
         // SAFETY: published, and the producer writes only past the head.
-        Some(unsafe { ring::read_element(self.raw.ring(channel), self.raw.tail(channel)) })
+        Some(unsafe { ring::read_element(&view.ring, view.tail) })
     }
 
     /// Fills `output` from `channel`. False, popping nothing, when `channel` holds fewer elements.
     pub fn pop_entire_slice(&mut self, channel: usize, output: &mut [T]) -> bool {
         let bytes = size_of_val(output) as u64;
-        if self.raw.available_for(channel, bytes) < bytes {
+        let view = self.raw.view(channel, bytes);
+        if view.available < bytes {
             return false;
         }
-        self.pop_into(channel, output);
+        self.pop_into(channel, &view, output);
         true
     }
 
     /// Pops what `channel` holds into the front of `output`, and returns how many elements.
     pub fn pop_partial_slice(&mut self, channel: usize, output: &mut [T]) -> usize {
-        let available = self.raw.available_for(channel, size_of_val(output) as u64);
-        let count = output.len().min((available / Self::ELEM_BYTES) as usize);
-        self.pop_into(channel, &mut output[..count]);
+        let view = self.raw.view(channel, size_of_val(output) as u64);
+        let count = output
+            .len()
+            .min((view.available / Self::ELEM_BYTES) as usize);
+        self.pop_into(channel, &view, &mut output[..count]);
         count
     }
 
     /// The oldest `n` elements of `channel`, read in place, if it holds that many.
     pub fn read_chunk(&mut self, channel: usize, n: usize) -> Option<ReadChunk<'_, T>> {
         let bytes = (n as u64).saturating_mul(Self::ELEM_BYTES);
-        if self.raw.available_for(channel, bytes) < bytes {
+        let view = self.raw.view(channel, bytes);
+        if view.available < bytes {
             return None;
         }
         Some(ReadChunk {
             consumer: self,
             channel,
+            ring: view.ring,
+            tail: view.tail,
             len: n,
         })
     }
@@ -228,11 +250,10 @@ impl<T: Copy> Consumer<T> {
         self.raw.is_abandoned()
     }
 
-    // The caller checked that `channel` holds `output.len()` elements, with an Acquire load of
-    // its head, which orders the reads.
-    fn pop_into(&mut self, channel: usize, output: &mut [T]) {
+    // The caller checked that `view` holds `output.len()` elements.
+    fn pop_into(&mut self, channel: usize, view: &raw_consumer::View, output: &mut [T]) {
         // SAFETY: published, and the producer writes only past the head.
-        unsafe { ring::read_into(self.raw.ring(channel), self.raw.tail(channel), output) };
+        unsafe { ring::read_into(&view.ring, view.tail, output) };
         self.raw.advance(channel, size_of_val(output) as u64);
     }
 }
@@ -242,6 +263,8 @@ impl<T: Copy> Consumer<T> {
 pub struct ReadChunk<'a, T: Copy> {
     consumer: &'a mut Consumer<T>,
     channel: usize,
+    ring: RingPtr, // valid while it borrows the consumer
+    tail: u64,
     len: usize,
 }
 
@@ -249,19 +272,16 @@ impl<T: Copy> ReadChunk<'_, T> {
     /// The chunk, split where the ring wraps.
     pub fn as_slices(&self) -> (&[T], &[T]) {
         const { assert!(size_of::<T>().is_power_of_two()) };
-        let raw = &self.consumer.raw;
         let bytes = self.len as u64 * Consumer::<T>::ELEM_BYTES;
         // SAFETY: the chunk was published, and borrows the consumer, so it isn't released.
-        let (first, second) =
-            unsafe { raw.ring(self.channel).slices(raw.tail(self.channel), bytes) };
+        let (first, second) = unsafe { self.ring.slices(self.tail, bytes) };
         (elements(first), elements(second))
     }
 
     /// The chunk as a pointer into the whole ring.
     pub fn as_raw(&self) -> RawChannel<'_, T> {
         const { assert!(size_of::<T>().is_power_of_two()) };
-        let raw = &self.consumer.raw;
-        RawChannel::new(raw.ring(self.channel), raw.tail(self.channel), self.len)
+        RawChannel::new(&self.ring, self.tail, self.len)
     }
 
     /// Elements in the chunk.

@@ -25,18 +25,18 @@ fn holds_fill<T: Copy + PartialEq + Debug>(capacities: &[usize], fill: T) {
 
 #[test]
 fn every_slot_holds_fill() {
-    holds_fill::<u8>(&[1], 0xab);
-    holds_fill::<u16>(&[100, 1, 300], 0xbeef);
-    holds_fill::<f32>(&[1000, 32], -1.5);
-    holds_fill::<u64>(&[5], u64::MAX - 1);
+    holds_fill::<u8>(&[129], 0xab);
+    holds_fill::<u16>(&[100, 65, 300], 0xbeef);
+    holds_fill::<f32>(&[1000, 33], -1.5);
+    holds_fill::<u64>(&[17], u64::MAX - 1);
     holds_fill::<[u64; 4]>(&[10, 100], [1, 2, 3, 4]);
-    holds_fill::<[u64; 16]>(&[3, 1], [9; 16]); // a line each
+    holds_fill::<[u64; 16]>(&[3, 2], [9; 16]); // a line each
     holds_fill::<f32>(&[], 0.0);
 }
 
 #[test]
 fn starts_empty() {
-    let (mut producer, mut consumer) = StreamRing::<f32>::new_prefaulted(&[100, 10], 7.0);
+    let (mut producer, mut consumer) = StreamRing::<f32>::new_prefaulted(&[100, 40], 7.0);
     let capacity = producer.capacity(0);
     assert_eq!(capacity, 128);
     assert!(consumer.is_empty(0));
@@ -55,7 +55,7 @@ fn starts_empty() {
 // elsewhere, popped samples included.
 #[test]
 fn pushes_overwrite_fill_in_place() {
-    let (mut producer, mut consumer) = StreamRing::<f32>::new_prefaulted(&[32, 32], 0.0);
+    let (mut producer, mut consumer) = StreamRing::<f32>::new_prefaulted(&[64, 64], 0.0);
     assert!(producer.push_entire_slice(0, &[1.0, 2.0, 3.0, 4.0, 5.0]));
     assert!(producer.push_entire_slice(1, &[-1.0, -2.0]));
     producer.flush();

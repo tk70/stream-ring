@@ -136,42 +136,42 @@ fn skip_slices<const K: usize>(_: &ReadChunk<'_, [u32; K]>, _: &[[u32; K]]) {}
 
 #[test]
 fn model_4_bytes() {
-    model::<1>([64, 1, 200], check_slices);
+    model::<1>([64, 33, 200], check_slices);
 }
 
 #[test]
 fn model_8_bytes() {
-    model::<2>([64, 3, 100], check_slices);
+    model::<2>([64, 17, 100], check_slices);
 }
 
 #[test]
 fn model_12_bytes() {
-    model::<3>([64, 10, 100], skip_slices);
+    model::<3>([64, 11, 100], skip_slices);
 }
 
 #[test]
 fn model_16_bytes() {
-    model::<4>([64, 8, 33], check_slices);
+    model::<4>([64, 9, 33], check_slices);
 }
 
 #[test]
 fn model_24_bytes() {
-    model::<6>([64, 5, 70], skip_slices);
+    model::<6>([64, 6, 70], skip_slices);
 }
 
 #[test]
 fn model_32_bytes() {
-    model::<8>([64, 4, 20], check_slices);
+    model::<8>([64, 5, 20], check_slices);
 }
 
 #[test]
 fn model_56_bytes() {
-    model::<14>([64, 2, 30], skip_slices);
+    model::<14>([64, 3, 30], skip_slices);
 }
 
 #[test]
 fn model_100_bytes() {
-    model::<25>([64, 1, 3], skip_slices);
+    model::<25>([64, 2, 3], skip_slices);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn model_124_bytes() {
 
 #[test]
 fn model_128_bytes() {
-    model::<32>([64, 1, 2], check_slices);
+    model::<32>([64, 2, 3], check_slices);
 }
 
 fn model<const K: usize>(

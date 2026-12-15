@@ -1,3 +1,4 @@
+use core::ptr::NonNull;
 use core::sync::atomic::AtomicU64;
 
 use crate::line::{LINE_BYTES, Line};
@@ -34,12 +35,12 @@ impl Shared {
         self.rings.len()
     }
 
-    pub(crate) fn head(&self, channel: usize) -> &AtomicU64 {
-        &self.heads[channel / CURSORS_PER_LINE].0[channel % CURSORS_PER_LINE]
+    pub(crate) fn head(&self, channel: usize) -> CursorPtr {
+        CursorPtr::new(&self.heads[channel / CURSORS_PER_LINE].0[channel % CURSORS_PER_LINE])
     }
 
-    pub(crate) fn tail(&self, channel: usize) -> &AtomicU64 {
-        &self.tails[channel / CURSORS_PER_LINE].0[channel % CURSORS_PER_LINE]
+    pub(crate) fn tail(&self, channel: usize) -> CursorPtr {
+        CursorPtr::new(&self.tails[channel / CURSORS_PER_LINE].0[channel % CURSORS_PER_LINE])
     }
 
     /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault
@@ -57,3 +58,25 @@ impl Shared {
 // released, and the consumer reads only between its tail and its head, so the threads never touch
 // the same bytes.
 unsafe impl Sync for Shared {}
+
+/// A cursor in [`Shared`], for an end to keep next to its own state, so its hot paths never reach
+/// through the `Arc`. Valid while the end holding it keeps the `Shared` alive.
+#[derive(Clone, Copy)]
+pub(crate) struct CursorPtr(NonNull<AtomicU64>);
+
+// SAFETY: it only ever gives out `&AtomicU64`, which any thread may use.
+unsafe impl Send for CursorPtr {}
+unsafe impl Sync for CursorPtr {}
+
+impl CursorPtr {
+    fn new(cursor: &AtomicU64) -> Self {
+        Self(NonNull::from(cursor))
+    }
+
+    /// # Safety
+    /// The [`Shared`] holding the cursor is alive.
+    #[inline]
+    pub(crate) unsafe fn get(&self) -> &AtomicU64 {
+        unsafe { self.0.as_ref() }
+    }
+}

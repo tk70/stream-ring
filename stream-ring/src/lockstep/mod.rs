@@ -85,7 +85,7 @@ impl<T: Copy, const N: usize, P: Policy> Producer<T, N, P> {
     }
 
     pub fn push_partial_slice(&mut self, input: &[&[T]; N]) -> usize {
-        // At least one element, so when nothing fits the push fails and flushes.
+        // At least one element, so when nothing fits the push fails, and flushes if it has to.
         let count = channel_len(input.map(|s| s.len())).min(self.slots().max(1));
         if self.push_entire_slice(&input.map(|s| &s[..count])) {
             count

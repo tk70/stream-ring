@@ -7,6 +7,7 @@ pub mod lockstep;
 pub mod nt;
 
 mod abandoned;
+mod dirty;
 mod line;
 mod ring;
 mod writer;

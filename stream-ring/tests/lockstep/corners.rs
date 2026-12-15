@@ -1,6 +1,6 @@
 use std::{hint, thread};
 
-use stream_ring::lockstep::StreamRing;
+use stream_ring::lockstep::{Performance, StreamRing};
 
 #[test]
 fn line_sized_elements() {
@@ -177,9 +177,10 @@ fn staged_elements_take_room() {
     assert_eq!((producer.slots(), consumer.slots()), (0, 12));
 }
 
-// `staged_elements_take_room` with `push`, whose power-of-two path checks the room on its own.
+// A push that fails while the consumer can free the room by popping what it sees leaves the staged
+// elements staged: flushing on every failure would publish a full ring element by element.
 #[test]
-fn single_push_into_full_ring_publishes_staged_elements_po2() {
+fn single_push_into_full_ring_leaves_staged_elements_po2() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
 
     for i in 0..32 {
@@ -193,22 +194,53 @@ fn single_push_into_full_ring_publishes_staged_elements_po2() {
     }
     assert_eq!((producer.slots(), consumer.slots()), (0, 60));
 
-    // No room: the push fails and publishes the staged elements.
+    // No room, but the consumer can make it.
     assert!(!producer.push([68]));
-    assert_eq!((producer.slots(), consumer.slots()), (0, 64));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 60));
 
+    consumer.read_chunk(1).unwrap().commit_all();
+    assert!(producer.push([68]));
+    producer.flush();
     let mut output = [0; 64];
     assert!(consumer.pop_entire_slice(&mut [&mut output]));
-    assert!(output.iter().copied().eq(4..68));
+    assert!(output.iter().copied().eq(5..69));
+}
 
-    // That flush left the line partly visible, so these are published as they are pushed.
-    for i in 68..72 {
+// `staged_elements_take_room` with `push`, whose power-of-two path checks the room on its own.
+// `Performance` holds back the last line it emitted, which takes the whole ring.
+#[test]
+fn single_push_publishes_what_blocks_it_po2() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1, Performance>::new(32);
+    for i in 0..32 {
         assert!(producer.push([i]));
     }
-    assert_eq!(consumer.slots(), 4);
-    let mut output = [0; 4];
+    assert_eq!((producer.slots(), consumer.slots()), (0, 0));
+
+    // No room, and none the consumer could make: the push fails and publishes the line.
+    assert!(!producer.push([32]));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 32));
+
+    let mut output = [0; 32];
     assert!(consumer.pop_entire_slice(&mut [&mut output]));
-    assert_eq!(output, [68, 69, 70, 71]);
+    assert!(output.iter().copied().eq(0..32));
+    assert!(producer.push([32]));
+}
+
+// A failed push publishes the line `Performance` holds back, but leaves the staged elements, which
+// the consumer doesn't need to free the room.
+#[test]
+fn failed_push_publishes_written_lines() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1, Performance>::new(64);
+    assert!(producer.push_entire_slice(&[&(0..52).collect::<Vec<_>>()]));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 0));
+
+    assert!(!producer.push_entire_slice(&[&[52; 13]]));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 32));
+
+    let mut output = [0; 32];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert!(output.iter().copied().eq(0..32));
+    assert!(producer.push_entire_slice(&[&[52; 13]]));
 }
 
 #[test]
@@ -229,6 +261,29 @@ fn partial_push_publishes_staged_elements_when_nothing_fits() {
     // Nothing fits, so it publishes them as a failed push does.
     assert_eq!(producer.push_partial_slice(&[&[[0; 3]]]), 0);
     assert_eq!((producer.slots(), consumer.slots()), (0, 10));
+}
+
+// The producer keeps the tail it last loaded, and loads it again when a push doesn't fit in the
+// room that one leaves.
+#[test]
+fn producer_reloads_tail_when_needed() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
+    assert!(producer.push_entire_slice(&[&[0; 64]]));
+    assert!(!producer.push([1]));
+    consumer.read_chunk(64).unwrap().commit_all();
+
+    // Nothing loaded the tail since: the pushes have to.
+    assert!(producer.push([1]));
+    assert!(producer.push_entire_slice(&[&[2; 63]]));
+    assert!(producer.is_full());
+    consumer.read_chunk(1).unwrap().commit_all();
+    assert!(producer.push([3]));
+    producer.flush();
+
+    let mut output = [0; 64];
+    assert!(consumer.pop_entire_slice(&mut [&mut output]));
+    assert_eq!(output[..63], [2; 63]);
+    assert_eq!(output[63], 3);
 }
 
 #[test]

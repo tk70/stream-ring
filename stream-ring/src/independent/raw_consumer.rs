@@ -2,80 +2,104 @@ use core::hint::cold_path;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::shared::Shared;
+use super::shared::{CursorPtr, Shared};
 use crate::abandoned;
-use crate::ring::Ring;
+use crate::dirty::Dirty;
+use crate::line::LINE_BYTES;
+use crate::ring::RingPtr;
 
 pub(crate) struct Consumer {
-    shared: Arc<Shared>,
     channels: Box<[Channel]>,
+    dirty: Dirty,        // channels whose tail moved since the last release
+    shared: Arc<Shared>, // keeps the rings and cursors alive
 }
 
-// One channel's consumer side.
-#[derive(Default)]
+// One channel's consumer side, in a line of its own, so the producer never reads a line the
+// consumer writes as it pops.
+#[repr(C, align(128))]
 struct Channel {
     head: u64, // the producer's head as last loaded, with Acquire: the bytes before it are readable
     tail: u64, // end of the bytes read; the producer can't reuse them until `release`
-    published: u64, // the tail the producer was last given
+    ring: RingPtr,
+    head_cursor: CursorPtr,
+    tail_cursor: CursorPtr,
+}
+
+const _: () = assert!(size_of::<Channel>() == LINE_BYTES as usize);
+
+/// What a channel holds to read.
+pub(crate) struct View {
+    pub(crate) ring: RingPtr, // valid while the consumer lives
+    pub(crate) tail: u64,     // stream position of the oldest unread byte
+    pub(crate) available: u64,
 }
 
 impl Consumer {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         let channels = (0..shared.channel_count())
-            .map(|_| Channel::default())
+            .map(|channel| Channel {
+                head: 0,
+                tail: 0,
+                ring: shared.rings[channel].ptr(),
+                head_cursor: shared.head(channel),
+                tail_cursor: shared.tail(channel),
+            })
             .collect();
-        Self { shared, channels }
+        Self {
+            dirty: Dirty::new(shared.channel_count()),
+            channels,
+            shared,
+        }
     }
 
     /// Bytes `channel` holds to read, after loading its head.
     pub(crate) fn refresh(&mut self, channel: usize) -> u64 {
         let ch = &mut self.channels[channel];
-        ch.head = self.shared.head(channel).load(Ordering::Acquire);
+        // SAFETY: the consumer keeps `Shared` alive.
+        ch.head = unsafe { ch.head_cursor.get() }.load(Ordering::Acquire);
         ch.head - ch.tail
     }
 
-    /// Bytes `channel` holds to read, at least `wanted` if it holds them. Loads its head only when
-    /// the cached one gives less than `wanted`.
+    /// What `channel` holds to read, at least `wanted` bytes if it holds them. Loads its head only
+    /// when the cached one gives less than `wanted`. The Acquire load that made `available`
+    /// visible orders reads of it.
     #[inline]
-    pub(crate) fn available_for(&mut self, channel: usize, wanted: u64) -> u64 {
-        let ch = &self.channels[channel];
-        let available = ch.head - ch.tail;
-        if available >= wanted {
-            return available;
+    pub(crate) fn view(&mut self, channel: usize, wanted: u64) -> View {
+        let ch = &mut self.channels[channel];
+        if ch.head - ch.tail < wanted {
+            cold_path();
+            // SAFETY: the consumer keeps `Shared` alive.
+            ch.head = unsafe { ch.head_cursor.get() }.load(Ordering::Acquire);
         }
-        cold_path();
-        self.refresh(channel)
-    }
-
-    /// Stream position of the oldest unread byte of `channel`.
-    pub(crate) fn tail(&self, channel: usize) -> u64 {
-        self.channels[channel].tail
-    }
-
-    pub(crate) fn ring(&self, channel: usize) -> &Ring {
-        &self.shared.rings[channel]
+        View {
+            ring: ch.ring,
+            tail: ch.tail,
+            available: ch.head - ch.tail,
+        }
     }
 
     /// Marks `len` more bytes of `channel` read. The producer sees them free after `release`.
+    #[inline]
     pub(crate) fn advance(&mut self, channel: usize, len: u64) {
         let ch = &mut self.channels[channel];
         debug_assert!(len <= ch.head - ch.tail);
         ch.tail += len;
+        self.dirty.set(channel);
     }
 
-    /// Gives the producer back what every channel read.
+    /// Gives the producer back what the channels read.
     pub(crate) fn release(&mut self) {
-        for (channel, ch) in self.channels.iter_mut().enumerate() {
-            if ch.tail != ch.published {
-                // Release: the reads of these bytes come before the producer can overwrite them.
-                self.shared.tail(channel).store(ch.tail, Ordering::Release);
-                ch.published = ch.tail;
-            }
-        }
+        let channels = &self.channels;
+        self.dirty.drain(|channel| {
+            let ch = &channels[channel];
+            // Release: the reads of these bytes come before the producer can overwrite them.
+            // SAFETY: the consumer keeps `Shared` alive.
+            unsafe { ch.tail_cursor.get() }.store(ch.tail, Ordering::Release);
+        });
     }
 
     pub(crate) fn capacity(&self, channel: usize) -> u64 {
-        self.shared.rings[channel].capacity()
+        self.channels[channel].ring.capacity()
     }
 
     pub(crate) fn channel_count(&self) -> usize {

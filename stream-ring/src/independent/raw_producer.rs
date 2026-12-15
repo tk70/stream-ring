@@ -3,71 +3,99 @@ use core::hint::cold_path;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::shared::Shared;
+use super::shared::{CursorPtr, Shared};
 use crate::abandoned;
+use crate::dirty::Dirty;
+use crate::line::{LINE_BYTES, Line};
 use crate::nt;
+use crate::ring::RingPtr;
 use crate::writer::Writer;
 
 pub(crate) struct Producer {
-    shared: Arc<Shared>,
     channels: Box<[Channel]>,
+    dirty: Dirty,        // channels whose `written` moved since the last release
+    shared: Arc<Shared>, // keeps the rings and cursors alive
 }
 
-// One channel's producer side.
+// One channel's producer side: first the line every push touches, then the staging line. Lines of
+// its own, so the consumer's writes never land on them.
+#[repr(C, align(128))]
 struct Channel {
-    writer: Writer<1>,
+    writer: Writer,
     tail: u64, // the consumer's tail as last loaded; the room it leaves can only have grown since
-    published: u64, // the head the consumer was last given; `written` runs ahead until `release`
+    ring: RingPtr,
+    head_cursor: CursorPtr,
+    tail_cursor: CursorPtr,
+    staging: Line,
+}
+
+const _: () = assert!(size_of::<Channel>() == 2 * LINE_BYTES as usize);
+
+impl Channel {
+    /// Bytes the channel can take, at least `wanted` if it can. Loads the tail only when the
+    /// cached one leaves less than `wanted`.
+    #[inline]
+    fn room_for(&mut self, wanted: u64) -> u64 {
+        let capacity = self.ring.capacity();
+        let room = self.writer.room(capacity, self.tail);
+        if room >= wanted {
+            return room;
+        }
+        cold_path();
+        // SAFETY: the producer keeps `Shared` alive.
+        self.tail = unsafe { self.tail_cursor.get() }.load(Ordering::Acquire);
+        self.writer.room(capacity, self.tail)
+    }
 }
 
 impl Producer {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         let channels = (0..shared.channel_count())
-            .map(|_| Channel {
+            .map(|channel| Channel {
                 writer: Writer::new(),
                 tail: 0,
-                published: 0,
+                ring: shared.rings[channel].ptr(),
+                head_cursor: shared.head(channel),
+                tail_cursor: shared.tail(channel),
+                staging: Line::UNINIT,
             })
             .collect();
-        Self { shared, channels }
-    }
-
-    /// Whether `byte_len` bytes fit in `channel`. Loads its tail only when the cached one leaves
-    /// too little room.
-    #[inline]
-    fn fits(&mut self, channel: usize, byte_len: u64) -> bool {
-        self.room_for(channel, byte_len) >= byte_len
+        Self {
+            dirty: Dirty::new(shared.channel_count()),
+            channels,
+            shared,
+        }
     }
 
     /// Bytes `channel` can take, at least `wanted` if it can. Loads its tail only when the cached
     /// one leaves less than `wanted`.
     #[inline]
     pub(crate) fn room_for(&mut self, channel: usize, wanted: u64) -> u64 {
-        let ch = &mut self.channels[channel];
-        let capacity = self.shared.rings[channel].capacity();
-        let room = ch.writer.room(capacity, ch.tail);
-        if room >= wanted {
-            return room;
-        }
-        cold_path();
-        ch.tail = self.shared.tail(channel).load(Ordering::Acquire);
-        ch.writer.room(capacity, ch.tail)
+        self.channels[channel].room_for(wanted)
     }
 
     /// # SAFETY
     /// `input` points at `len` elements.
     #[inline]
     pub(crate) unsafe fn push<T>(&mut self, channel: usize, input: *const T, len: usize) -> bool {
-        if !self.fits(channel, (len * size_of::<T>()) as u64) {
+        let ch = &mut self.channels[channel];
+        let byte_len = (len * size_of::<T>()) as u64;
+        if ch.room_for(byte_len) < byte_len {
             return false;
         }
-        let ring = array::from_ref(&self.shared.rings[channel]);
-        // SAFETY: the caller's `len`, and the room checked above.
-        unsafe {
-            self.channels[channel]
-                .writer
-                .write(ring, [input], len, |_| {})
+        // SAFETY: the caller's `len`, and the room checked above. `shared` keeps the ring alive.
+        let moved = unsafe {
+            ch.writer.write(
+                array::from_mut(&mut ch.staging),
+                array::from_ref(&ch.ring),
+                [input],
+                len,
+                |_| {},
+            )
         };
+        if moved {
+            self.dirty.set(channel);
+        }
         true
     }
 
@@ -77,56 +105,66 @@ impl Producer {
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`.
     #[inline]
     pub(crate) unsafe fn push_single<T: Copy>(&mut self, channel: usize, value: T) -> bool {
-        if !self.fits(channel, size_of::<T>() as u64) {
+        let ch = &mut self.channels[channel];
+        if ch.room_for(size_of::<T>() as u64) < size_of::<T>() as u64 {
             return false;
         }
-        let ring = array::from_ref(&self.shared.rings[channel]);
-        // SAFETY: the caller's size, and the room checked above.
-        unsafe {
-            self.channels[channel]
-                .writer
-                .write_single(ring, [value], |_| {})
+        // SAFETY: the caller's size, and the room checked above. `shared` keeps the ring alive.
+        let moved = unsafe {
+            ch.writer.write_single(
+                array::from_mut(&mut ch.staging),
+                array::from_ref(&ch.ring),
+                [value],
+                |_| {},
+            )
         };
+        if moved {
+            self.dirty.set(channel);
+        }
         true
     }
 
-    /// Makes what every channel wrote visible to the consumer, behind a single fence. Staged
+    /// Makes what the channels wrote visible to the consumer, behind a single fence. Staged
     /// bytes stay with the producer.
     pub(crate) fn release(&mut self) {
-        let mut fenced = false;
-        for (channel, ch) in self.channels.iter_mut().enumerate() {
-            let written = ch.writer.written();
-            if written == ch.published {
-                continue;
-            }
-            if !fenced {
-                // Orders the non-temporal stores before it, the Release stores the plain ones.
-                nt::fence();
-                fenced = true;
-            }
-            self.shared.head(channel).store(written, Ordering::Release);
-            ch.published = written;
+        if self.dirty.is_empty() {
+            return;
         }
+        // Orders the non-temporal stores before it, the Release stores the plain ones.
+        nt::fence();
+        let channels = &self.channels;
+        self.dirty.drain(|channel| {
+            let ch = &channels[channel];
+            // SAFETY: the producer keeps `Shared` alive.
+            unsafe { ch.head_cursor.get() }.store(ch.writer.written(), Ordering::Release);
+        });
     }
 
     /// `release`, after writing every channel's staged bytes to its ring with plain stores.
     pub(crate) fn flush(&mut self) {
-        for (ch, ring) in self.channels.iter_mut().zip(&self.shared.rings) {
-            ch.writer.flush_staged(array::from_ref(ring));
+        for (channel, ch) in self.channels.iter_mut().enumerate() {
+            // SAFETY: `shared` keeps the ring alive.
+            let staged = unsafe {
+                ch.writer
+                    .flush_staged(array::from_ref(&ch.staging), array::from_ref(&ch.ring))
+            };
+            if staged {
+                self.dirty.set(channel);
+            }
         }
         self.release();
     }
 
     /// Bytes `channel` can take, from a fresh load of its tail. Staged bytes count as used.
     pub(crate) fn free(&self, channel: usize) -> u64 {
-        let tail = self.shared.tail(channel).load(Ordering::Acquire);
-        self.channels[channel]
-            .writer
-            .room(self.capacity(channel), tail)
+        let ch = &self.channels[channel];
+        // SAFETY: the producer keeps `Shared` alive.
+        let tail = unsafe { ch.tail_cursor.get() }.load(Ordering::Acquire);
+        ch.writer.room(ch.ring.capacity(), tail)
     }
 
     pub(crate) fn capacity(&self, channel: usize) -> u64 {
-        self.shared.rings[channel].capacity()
+        self.channels[channel].ring.capacity()
     }
 
     pub(crate) fn channel_count(&self) -> usize {

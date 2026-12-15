@@ -5,8 +5,9 @@ use stream_ring::lockstep::{ReadChunk, StreamRing};
 const LINE: usize = 128;
 
 // Stream positions in bytes. A line becomes readable when it fills or on `flush`. After a
-// `flush`, the rest of that line is readable as soon as it is pushed. A failed push flushes, and
-// so does a partial push that fits nothing.
+// `flush`, the rest of that line is readable as soon as it is pushed. A failed push, a partial
+// push that fits nothing included, flushes when it wouldn't fit even once the consumer pops all
+// it can read. (It also publishes the lines written, which `Visibility`, modelled here, has.)
 #[derive(Default)]
 struct Model<const K: usize, const CAPACITY: usize> {
     pushed: usize,
@@ -30,6 +31,11 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
         (self.published - self.popped) / Self::SIZE
     }
 
+    // `free` once the consumer pops all it can read.
+    fn free_once_drained(&self) -> usize {
+        self.free() + self.readable()
+    }
+
     fn to_push(&self, len: usize) -> [Vec<[u32; K]>; 2] {
         stream(self.pushed / Self::SIZE, len)
     }
@@ -40,7 +46,9 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
 
     fn push(&mut self, len: usize) -> bool {
         if len > self.free() {
-            self.flush();
+            if len > self.free_once_drained() {
+                self.flush();
+            }
             return false;
         }
         self.pushed += len * Self::SIZE;

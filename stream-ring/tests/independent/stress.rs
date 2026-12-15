@@ -84,7 +84,7 @@ impl OddSizedType {
 #[test]
 fn thread_odd_sized_elements_flushed() {
     const COUNT: u32 = 300_000;
-    let (mut producer, mut consumer) = StreamRing::<OddSizedType>::new(&[40, 9]);
+    let (mut producer, mut consumer) = StreamRing::<OddSizedType>::new(&[40, 11]);
 
     let writer = thread::spawn(move || {
         let data: Vec<OddSizedType> = (0..COUNT).map(OddSizedType::nth).collect();

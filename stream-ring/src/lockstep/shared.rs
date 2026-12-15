@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::line::{CachePadded, Line};
 use crate::nt;
-use crate::ring::Ring;
+use crate::ring::{Ring, RingPtr};
 
 // Positions are in bytes. `head` can end inside an element, and the consumer reads only the
 // whole elements before it.
@@ -23,9 +23,9 @@ impl<const N: usize> Shared<N> {
         }
     }
 
-    /// Ring length in bytes.
-    pub(crate) fn capacity(&self) -> u64 {
-        self.rings[0].capacity()
+    /// Where the rings are, for an end to keep.
+    pub(crate) fn ring_ptrs(&self) -> [RingPtr; N] {
+        self.rings.each_ref().map(Ring::ptr)
     }
 
     /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault

@@ -10,7 +10,6 @@ use crate::nt;
 /// to the ring modulo its length. Uninitialized until written.
 pub(crate) struct Ring {
     lines: Box<[UnsafeCell<Line>]>,
-    mask: u64, // length in bytes - 1
 }
 
 impl Ring {
@@ -24,48 +23,14 @@ impl Ring {
         Self {
             // A line is `MaybeUninit` bytes, so an uninitialized one is valid.
             lines: unsafe { Box::new_uninit_slice(lines).assume_init() },
-            mask: bytes - 1,
         }
     }
 
-    /// Length in bytes.
-    pub(crate) fn capacity(&self) -> u64 {
-        self.mask + 1
-    }
-
-    pub(crate) fn mask(&self) -> u64 {
-        self.mask
-    }
-
-    pub(crate) fn as_ptr(&self) -> *const u8 {
-        self.lines.as_ptr().cast()
-    }
-
-    /// The byte at stream position `position`.
-    #[inline]
-    pub(crate) fn at(&self, position: u64) -> *mut u8 {
-        let ring = self.lines.as_ptr().cast_mut().cast::<u8>();
-        ring.wrapping_add((position & self.mask) as usize)
-    }
-
-    /// The `len` bytes from stream position `position`, split where the ring wraps.
-    ///
-    /// # Safety
-    /// `len` is at most the ring's length, and nothing writes those bytes while the slices live.
-    pub(crate) unsafe fn slices(
-        &self,
-        position: u64,
-        len: u64,
-    ) -> (&[MaybeUninit<u8>], &[MaybeUninit<u8>]) {
-        debug_assert!(len <= self.capacity());
-        let ring = self.as_ptr().cast::<MaybeUninit<u8>>();
-        let start = position & self.mask;
-        let first = len.min(self.capacity() - start);
-        unsafe {
-            (
-                slice::from_raw_parts(ring.add(start as usize), first as usize),
-                slice::from_raw_parts(ring, (len - first) as usize),
-            )
+    /// Where the ring is, for an end to keep.
+    pub(crate) fn ptr(&self) -> RingPtr {
+        RingPtr {
+            base: self.lines.as_ptr().cast_mut().cast(),
+            mask: self.lines.len() as u64 * LINE_BYTES - 1,
         }
     }
 
@@ -79,15 +44,70 @@ impl Ring {
     }
 }
 
+/// A ring's address and length. Each end keeps a copy per channel, next to its own cursors, so its
+/// hot paths never reach through the shared state. Valid while the end holding it keeps the
+/// [`Ring`] alive.
+#[derive(Clone, Copy)]
+pub(crate) struct RingPtr {
+    base: *mut u8, // derived from the ring's `UnsafeCell`s, so writes through it are allowed
+    mask: u64,     // length in bytes - 1
+}
+
+// SAFETY: an address and a mask. What may be done through them is up to the end that holds them,
+// which follows the ring's protocol on whatever thread it runs.
+unsafe impl Send for RingPtr {}
+unsafe impl Sync for RingPtr {}
+
+impl RingPtr {
+    /// Length in bytes.
+    #[inline]
+    pub(crate) fn capacity(&self) -> u64 {
+        self.mask + 1
+    }
+
+    /// The byte at stream position `position`.
+    #[inline]
+    pub(crate) fn at(&self, position: u64) -> *mut u8 {
+        self.base.wrapping_add((position & self.mask) as usize)
+    }
+
+    /// The `len` bytes from stream position `position`, split where the ring wraps.
+    ///
+    /// # Safety
+    /// The ring is alive, `len` is at most its length, and nothing writes those bytes while the
+    /// slices live.
+    pub(crate) unsafe fn slices(
+        &self,
+        position: u64,
+        len: u64,
+    ) -> (&[MaybeUninit<u8>], &[MaybeUninit<u8>]) {
+        debug_assert!(len <= self.capacity());
+        let ring = self.base.cast_const().cast::<MaybeUninit<u8>>();
+        let start = position & self.mask;
+        let first = len.min(self.capacity() - start);
+        unsafe {
+            (
+                slice::from_raw_parts(ring.add(start as usize), first as usize),
+                slice::from_raw_parts(ring, (len - first) as usize),
+            )
+        }
+    }
+}
+
 /// The element of `T` at stream position `position`.
 ///
 /// # Safety
 /// The producer published those bytes, and nothing writes them meanwhile.
-pub(crate) unsafe fn read_element<T: Copy>(ring: &Ring, position: u64) -> T {
+#[inline]
+pub(crate) unsafe fn read_element<T: Copy>(ring: &RingPtr, position: u64) -> T {
+    // Power-of-two elements sit at multiples of their size, so they never straddle the ring end,
+    // and are aligned. The size check folds at compile time.
+    if size_of::<T>().is_power_of_two() {
+        return unsafe { ring.at(position).cast::<T>().read() };
+    }
     let (first, second) = unsafe { ring.slices(position, size_of::<T>() as u64) };
-    // Power-of-two elements never straddle the ring end. The size check folds at compile time.
-    if size_of::<T>().is_power_of_two() || second.is_empty() {
-        return elements(first)[0];
+    if second.is_empty() {
+        return unsafe { first.as_ptr().cast::<T>().read() };
     }
     let mut value = MaybeUninit::uninit();
     join(first, second, bytes_mut(slice::from_mut(&mut value)));
@@ -100,7 +120,7 @@ pub(crate) unsafe fn read_element<T: Copy>(ring: &Ring, position: u64) -> T {
 /// # Safety
 /// The producer published those bytes, and an Acquire load of its cursor came before this call.
 /// Nothing writes them meanwhile.
-pub(crate) unsafe fn read_into<T: Copy>(ring: &Ring, position: u64, out: &mut [T]) {
+pub(crate) unsafe fn read_into<T: Copy>(ring: &RingPtr, position: u64, out: &mut [T]) {
     let (first, second) = unsafe { ring.slices(position, size_of_val(out) as u64) };
     join_nt(first, second, bytes_mut(out));
 }
@@ -116,13 +136,13 @@ pub struct RawChannel<'a, T> {
 
 impl<T> RawChannel<'_, T> {
     /// The `len` elements of `ring` from stream position `position`. Only for power-of-two `T`.
-    pub(crate) fn new(ring: &Ring, position: u64, len: usize) -> Self {
+    pub(crate) fn new(ring: &RingPtr, position: u64, len: usize) -> Self {
         let size = size_of::<T>() as u64;
         debug_assert!(size.is_power_of_two());
         Self {
-            ring: ring.as_ptr().cast(),
-            mask: (ring.mask() / size) as usize,
-            start: ((position & ring.mask()) / size) as usize,
+            ring: ring.base.cast_const().cast(),
+            mask: (ring.mask / size) as usize,
+            start: ((position & ring.mask) / size) as usize,
             len,
             _chunk: PhantomData,
         }

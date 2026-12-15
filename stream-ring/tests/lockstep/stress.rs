@@ -1,11 +1,41 @@
 use std::{hint, thread};
 
-use stream_ring::lockstep::StreamRing;
+use stream_ring::lockstep::{Performance, Policy, StreamRing, Visibility};
+
+// Each under both policies: `Performance` holds back a line, which a full ring has to publish.
+#[test]
+fn thread_elements_visibility() {
+    thread_elements::<Visibility>();
+}
 
 #[test]
-fn thread_elements() {
+fn thread_elements_performance() {
+    thread_elements::<Performance>();
+}
+
+#[test]
+fn thread_slices_visibility() {
+    thread_slices::<Visibility>();
+}
+
+#[test]
+fn thread_slices_performance() {
+    thread_slices::<Performance>();
+}
+
+#[test]
+fn thread_odd_sized_elements_visibility() {
+    thread_odd_sized_elements::<Visibility>();
+}
+
+#[test]
+fn thread_odd_sized_elements_performance() {
+    thread_odd_sized_elements::<Performance>();
+}
+
+fn thread_elements<P: Policy + Send + 'static>() {
     const COUNT: u32 = 1000_000;
-    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(64);
+    let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
 
     let writer = thread::spawn(move || {
         let mut sent = 0;
@@ -32,10 +62,9 @@ fn thread_elements() {
     writer.join().unwrap();
 }
 
-#[test]
-fn thread_slices() {
+fn thread_slices<P: Policy + Send + 'static>() {
     const COUNT: usize = 1000_000;
-    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(64);
+    let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
 
     let writer = thread::spawn(move || {
         let data: Vec<u32> = (0..COUNT as u32).collect();
@@ -73,10 +102,9 @@ impl OddSizedType {
 
 // Pushes of 1 to 40 elements, some spanning several lines, and a flush after every 8th push,
 // which leaves a line partly visible.
-#[test]
-fn thread_odd_sized_elements() {
+fn thread_odd_sized_elements<P: Policy + Send + 'static>() {
     const COUNT: u32 = 300_000;
-    let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1>::new(40);
+    let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1, P>::new(40);
 
     let writer = thread::spawn(move || {
         let data: Vec<OddSizedType> = (0..COUNT).map(OddSizedType::nth).collect();
