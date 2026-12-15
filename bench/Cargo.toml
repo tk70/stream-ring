@@ -28,16 +28,36 @@ windows-sys = { version = "0.101", features = [
 [lib]
 bench = false
 
+# A folder for each kind of ring, outside Cargo's discovery. Each `independent` bench is the
+# `lockstep` one of its name, on several channels.
 [[bench]]
-name = "throughput"
+name = "lockstep_throughput"
+path = "benches/lockstep/throughput.rs"
 harness = false
 
 [[bench]]
-name = "cache_pollution"
+name = "lockstep_cache_pollution"
+path = "benches/lockstep/cache_pollution.rs"
 harness = false
 
 [[bench]]
-name = "cache_pollution_interleaved"
+name = "lockstep_cache_pollution_interleaved"
+path = "benches/lockstep/cache_pollution_interleaved.rs"
+harness = false
+
+[[bench]]
+name = "independent_throughput"
+path = "benches/independent/throughput.rs"
+harness = false
+
+[[bench]]
+name = "independent_cache_pollution"
+path = "benches/independent/cache_pollution.rs"
+harness = false
+
+[[bench]]
+name = "independent_cache_pollution_interleaved"
+path = "benches/independent/cache_pollution_interleaved.rs"
 harness = false
 
 # A folder of its own, outside Cargo's discovery: `read.rs` and `write.rs` are its modules.
