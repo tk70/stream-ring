@@ -13,8 +13,8 @@
 //!
 //! Meanwhile the consumer waits for each half to be in, then pops it in 8 KiB slices into a buffer
 //! that stays in L1 and sums them: every two iterations add up to the working set's sum. It times
-//! the halves of 2 from the barrier, waits included. The ring holds every push of a run, so the
-//! producer never waits for the consumer.
+//! the pops of each half of 2, not the waits, which time the producer. The ring holds every push of
+//! a run, so the producer never waits for the consumer.
 
 use std::hint;
 use std::time::{Duration, Instant};
@@ -44,7 +44,8 @@ Meanwhile the consumer waits for each half, pops it in 8 KiB slices and sums the
 holds every push of a run, so the producer never waits for the consumer.
 Columns, µs, mean of a run's iterations, median of the rounds:
   read+stream  1
-  consumed     the consumer popping and summing 1's half, waiting for it included
+  consumed     the consumer popping and summing 1's half, not waiting for it: the waits time
+               the producer
 Blocks: equal runs of words, read in a shuffled order. 1 reads the working set straight through,
 one per word is a full shuffle.
 ";
@@ -141,10 +142,10 @@ impl Benchmarks {
 
 // Seconds a stream of half a working set of `bytes` takes, a mean over `ITERATIONS`: the words of
 // half its blocks pushed a block at a time (a half at most), the halves taking turns. The ring is
-// flushed once, after them. It holds every push of the run and is prefaulted. Then seconds the
-// consumer takes for each of those halves, waiting for it included, a mean too: it waits until a
-// half is in, then pops it in `POP_WORDS` slices and sums them. Both are timed from the barrier the
-// two threads meet at once their warm-up halves are through. The working set is made on the
+// flushed once, after them. It holds every push of the run and is prefaulted. The stream is timed
+// from the barrier the two threads meet at once their warm-up halves are through. Then seconds the
+// consumer takes for each of those halves, a mean too: it waits until a half is in, then pops it in
+// `POP_WORDS` slices and sums them, and only that is timed. The working set is made on the
 // producer's CPU and returned.
 fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
     let half = bytes / size_of::<Word>() / 2;
@@ -204,25 +205,31 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
         },
         |mut consumer, start| {
             let mut buffer = [Word([0; 4]); POP_WORDS];
+            // Waits for a half, then pops it and adds it to `sum`. Returns the sum, and how long
+            // the pops took.
             let mut consume_half = |sum| {
                 while consumer.slots() < half {
                     hint::spin_loop();
                 }
-                (0..half / POP_WORDS).fold(sum, |sum, _| {
+                let begin = Instant::now();
+                let sum = (0..half / POP_WORDS).fold(sum, |sum, _| {
                     assert!(consumer.pop_entire_slice(&mut buffer));
                     buffer.iter().fold(sum, add_word)
-                })
+                });
+                // Summed before the clock is read.
+                (hint::black_box(sum), begin.elapsed())
             };
             let mut sum = 0;
             for _ in 0..WARM_UP_ITERATIONS {
-                sum = consume_half(sum);
+                sum = consume_half(sum).0;
             }
             start.wait();
-            let begin = Instant::now();
+            let mut consuming = Duration::ZERO;
             for _ in WARM_UP_ITERATIONS..iterations {
-                sum = consume_half(sum);
+                let popping;
+                (sum, popping) = consume_half(sum);
+                consuming += popping;
             }
-            let consuming = begin.elapsed();
             (sum, consuming.as_secs_f64() / ITERATIONS as f64)
         },
     );

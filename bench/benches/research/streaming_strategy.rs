@@ -6,7 +6,8 @@
 //! The producer reads its working set, then writes as many bytes into the ring, in slices of one
 //! source slice that stays in L1, lap after lap until the ring is full: the way cache_pollution.rs
 //! streams. The consumer waits for each slice to be published, copies it into a buffer that stays
-//! in L1 and sums it. The two start together, on a spin barrier.
+//! in L1 and sums it, timing only the copies and sums: the waits time the producer. The two start
+//! together, on a spin barrier.
 
 use std::alloc::{self, Layout};
 use std::hint;
@@ -41,7 +42,8 @@ Each run, the producer and the consumer on cores of their own, started together:
 What each run measures:
   WS reads  the producer reading its working set, every lap
   producer  the producer in all: working set reads and ring writes
-  consumer  the consumer in all, waits included
+  consumer  the consumer copying and summing, not waiting: its clock stops while it waits for a
+            slice
 r: the working set is read in blocks, equal runs of words, in a shuffled order. r = 0 is one block,
 read straight through; r = 1 a block per word, a full shuffle.
 ";
@@ -144,8 +146,8 @@ impl Benchmarks {
 }
 
 // Seconds the producer spends reading a working set of `bytes`, seconds it takes in all, and
-// seconds the consumer takes in all, for one pass over the ring with `W` and `R`; and the working
-// set's blocks. The working set is made on the producer's CPU.
+// seconds the consumer spends copying and summing, its waits left out, for one pass over the ring
+// with `W` and `R`; and the working set's blocks. The working set is made on the producer's CPU.
 fn benchmark<W: Write, R: Read>(
     cpus: [Cpu; 2],
     ring: &Ring,
@@ -190,14 +192,23 @@ fn benchmark<W: Write, R: Read>(
             cpus[1].pin();
             let mut buffer = Slice([0; SLICE / 8]);
             start.wait();
-            let begin = Instant::now();
+            // The clock is read only where a wait begins and ends: never, without waits.
+            let mut consuming = Duration::ZERO;
+            let mut busy = Instant::now(); // since the last wait
             let (mut sum, mut published) = (0, 0);
             for at in (0..end).step_by(SLICE) {
-                while published < at + SLICE {
+                if published < at + SLICE {
                     published = head.0.load(Ordering::Acquire);
-                    if published < at + SLICE {
+                }
+                if published < at + SLICE {
+                    // Summed before the clock is read.
+                    sum = hint::black_box(sum);
+                    consuming += busy.elapsed();
+                    while published < at + SLICE {
                         hint::spin_loop();
+                        published = head.0.load(Ordering::Acquire);
                     }
+                    busy = Instant::now();
                 }
                 // SAFETY: in the ring, and published, so the producer no longer writes it.
                 let src = unsafe { ring.slice(at) };
@@ -205,7 +216,8 @@ fn benchmark<W: Write, R: Read>(
                 unsafe { R::read_slice(src, buffer.bytes_mut()) };
                 sum = buffer.sum(sum);
             }
-            (sum, begin.elapsed())
+            sum = hint::black_box(sum);
+            (sum, consuming + busy.elapsed())
         });
         start.go();
         (producer.join().unwrap(), consumer.join().unwrap())
