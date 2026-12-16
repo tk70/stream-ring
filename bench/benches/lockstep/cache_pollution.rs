@@ -35,7 +35,6 @@ Blocks: equal runs of words, read in a shuffled order. 1 reads the working set s
 one per word is a full shuffle.
 ";
 
-#[rustfmt::skip]
 fn main() {
     let [cpu] = affinity::choose();
     cpu.pin();
@@ -43,26 +42,13 @@ fn main() {
     println!("{LEGEND}");
     let mut bench = Benchmarks::default();
     for _ in 0..ROUNDS {
-        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 0.0);
-        bench.run::<Rtrb>(1.0, 0.0);
-        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 0.5);
-        bench.run::<Rtrb>(1.0, 0.5);
-        bench.run::<StreamRing<lockstep::Visibility>>(1.0, 1.0);
-        bench.run::<Rtrb>(1.0, 1.0);
-
-        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 0.0);
-        bench.run::<Rtrb>(4.0, 0.0);
-        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 0.5);
-        bench.run::<Rtrb>(4.0, 0.5);
-        bench.run::<StreamRing<lockstep::Visibility>>(4.0, 1.0);
-        bench.run::<Rtrb>(4.0, 1.0);
-
-        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 0.0);
-        bench.run::<Rtrb>(12.0, 0.0);
-        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 0.5);
-        bench.run::<Rtrb>(12.0, 0.5);
-        bench.run::<StreamRing<lockstep::Visibility>>(12.0, 1.0);
-        bench.run::<Rtrb>(12.0, 1.0);
+        for mib in [1.0, 4.0, 12.0] {
+            for r in [0.0, 0.5, 1.0] {
+                bench.run::<StreamRing<lockstep::Visibility>>(mib, r);
+                bench.run::<StreamRing<lockstep::Performance>>(mib, r);
+                bench.run::<Rtrb>(mib, r);
+            }
+        }
     }
     bench.report();
 }
@@ -111,7 +97,7 @@ impl Benchmarks {
     // Medians.
     fn report(mut self) {
         println!(
-            "{:<47} {:>11} {:>11} {:>11} {:>14}",
+            "{:<48} {:>11} {:>11} {:>11} {:>14}",
             "µs", "read before", "read after", "stream", "after+stream"
         );
         for line in &mut self.lines {
@@ -120,7 +106,7 @@ impl Benchmarks {
             line.stream_us.sort_by(f64::total_cmp);
             line.after_stream_us.sort_by(f64::total_cmp);
             println!(
-                "{:<47} {:>11.1} {:>11.1} {:>11.1} {:>14.1}",
+                "{:<48} {:>11.1} {:>11.1} {:>11.1} {:>14.1}",
                 line.name,
                 line.before_us[ROUNDS / 2],
                 line.after_us[ROUNDS / 2],
