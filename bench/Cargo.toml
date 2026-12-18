@@ -11,7 +11,7 @@ publish = false
 # already a dependency of comfy-table, writes to style parts of a cell.
 comfy-table = { version = "8.0.1", features = ["custom_styling"] }
 crossterm = { version = "0.29", default-features = false }
-rtrb = "0.3"
+rtrb = "0.4"
 stream-ring = { path = "../stream-ring" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -64,6 +64,13 @@ harness = false
 [[bench]]
 name = "streaming_strategy"
 path = "benches/research/streaming_strategy.rs"
+harness = false
+
+# A folder of lab examples, outside Cargo's discovery: each simulates a real program streaming
+# through the rings.
+[[bench]]
+name = "lab_synth"
+path = "benches/lab_examples/synth.rs"
 harness = false
 
 # Not the workspace lints: benchmark code doesn't need docs on every item.
