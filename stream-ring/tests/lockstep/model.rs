@@ -1,6 +1,6 @@
 use std::array;
 
-use stream_ring::lockstep::{ReadChunk, StreamRing};
+use stream_ring::lockstep::{Auto, ConsumerPolicy, ReadChunk, StreamRing, Visibility};
 
 const LINE: usize = 128;
 
@@ -96,7 +96,10 @@ fn stream<const K: usize>(start: usize, len: usize) -> [Vec<[u32; K]>; 2] {
     })
 }
 
-fn check_slices<const K: usize>(chunk: &ReadChunk<'_, [u32; K], 2>, expected: &[Vec<[u32; K]>; 2]) {
+pub(crate) fn check_slices<const K: usize, C: ConsumerPolicy>(
+    chunk: &ReadChunk<'_, [u32; K], 2, C>,
+    expected: &[Vec<[u32; K]>; 2],
+) {
     for (channel, expected) in expected.iter().enumerate() {
         let (first, second) = chunk.as_slices(channel);
         assert_eq!([first, second].concat(), *expected);
@@ -110,7 +113,11 @@ fn check_slices<const K: usize>(chunk: &ReadChunk<'_, [u32; K], 2>, expected: &[
 }
 
 // `as_slices` and `as_raw` take only power-of-two elements.
-fn skip_slices<const K: usize>(_: &ReadChunk<'_, [u32; K], 2>, _: &[Vec<[u32; K]>; 2]) {}
+pub(crate) fn skip_slices<const K: usize, C: ConsumerPolicy>(
+    _: &ReadChunk<'_, [u32; K], 2, C>,
+    _: &[Vec<[u32; K]>; 2],
+) {
+}
 
 #[test]
 fn model_4_bytes() {
@@ -190,11 +197,19 @@ fn model_128_bytes_one_line_ring() {
 fn model<const K: usize, const CAPACITY: usize>(
     check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec<[u32; K]>; 2]),
 ) {
-    let (mut producer, mut consumer) = StreamRing::<[u32; K], 2>::new(CAPACITY);
+    model_with::<K, CAPACITY, Auto>(100_000, check_chunk);
+}
+
+// `steps` random calls on a ring whose consumer reads with `C`, each checked against the model.
+pub(crate) fn model_with<const K: usize, const CAPACITY: usize, C: ConsumerPolicy>(
+    steps: usize,
+    check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2, C>, &[Vec<[u32; K]>; 2]),
+) {
+    let (mut producer, mut consumer) = StreamRing::<[u32; K], 2, Visibility, C>::new(CAPACITY);
     let mut model = Model::<K, CAPACITY>::default();
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
 
-    for _ in 0..100_000 {
+    for _ in 0..steps {
         match random.below(7) {
             // push one
             0 => {

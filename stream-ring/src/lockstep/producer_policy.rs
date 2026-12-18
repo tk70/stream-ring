@@ -1,7 +1,8 @@
 use super::shared::Shared;
 
-/// When pushed elements become visible to the consumer. Chosen at compile time.
-pub trait Policy {
+/// When pushed elements become visible to the consumer. Chosen at compile time, like
+/// [`ConsumerPolicy`](super::ConsumerPolicy) for the other end.
+pub trait ProducerPolicy {
     /// Before a push's non-temporal stores. `written` is the end of the bytes already in the
     /// rings.
     fn before_emit<const N: usize>(_shared: &Shared<N>, _written: u64) {}
@@ -16,7 +17,7 @@ pub trait Policy {
 /// data stores become visible.
 pub struct Visibility;
 
-impl Policy for Visibility {
+impl ProducerPolicy for Visibility {
     fn after_push<const N: usize>(shared: &Shared<N>, written: u64) {
         shared.publish(written);
     }
@@ -29,7 +30,7 @@ impl Policy for Visibility {
 /// some of the latency to hide between pushes.
 pub struct Performance;
 
-impl Policy for Performance {
+impl ProducerPolicy for Performance {
     fn before_emit<const N: usize>(shared: &Shared<N>, written: u64) {
         shared.publish(written);
     }

@@ -3,7 +3,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use super::policy::Policy;
+use super::producer_policy::ProducerPolicy;
 use super::shared::Shared;
 use crate::abandoned;
 use crate::line::Line;
@@ -12,7 +12,7 @@ use crate::writer::Writer;
 
 // First what every push reads, then the staging lines, which start on a line of their own.
 #[repr(C)]
-pub(crate) struct Producer<const N: usize, P: Policy> {
+pub(crate) struct Producer<const N: usize, P: ProducerPolicy> {
     writer: Writer, // `written` runs ahead of `head` until the policy or `flush` publishes it
     tail: u64,      // the consumer's, when last loaded: the room it leaves is there at least
     rings: [RingPtr; N],
@@ -21,7 +21,7 @@ pub(crate) struct Producer<const N: usize, P: Policy> {
     _policy: PhantomData<P>,
 }
 
-impl<const N: usize, P: Policy> Producer<N, P> {
+impl<const N: usize, P: ProducerPolicy> Producer<N, P> {
     pub(crate) fn new(shared: Arc<Shared<N>>) -> Self {
         Self {
             writer: Writer::new(),
@@ -140,7 +140,7 @@ impl<const N: usize, P: Policy> Producer<N, P> {
     }
 }
 
-impl<const N: usize, P: Policy> Drop for Producer<N, P> {
+impl<const N: usize, P: ProducerPolicy> Drop for Producer<N, P> {
     fn drop(&mut self) {
         self.flush();
     }

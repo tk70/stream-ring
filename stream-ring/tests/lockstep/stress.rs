@@ -1,6 +1,6 @@
 use std::{hint, thread};
 
-use stream_ring::lockstep::{Performance, Policy, StreamRing, Visibility};
+use stream_ring::lockstep::{Performance, ProducerPolicy, StreamRing, Visibility};
 
 // Each under both policies: `Performance` holds back a line, which a full ring has to publish.
 #[test]
@@ -33,7 +33,7 @@ fn thread_odd_sized_elements_performance() {
     thread_odd_sized_elements::<Performance>();
 }
 
-fn thread_elements<P: Policy + Send + 'static>() {
+fn thread_elements<P: ProducerPolicy + Send + 'static>() {
     const COUNT: u32 = 1000_000;
     let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
 
@@ -62,7 +62,7 @@ fn thread_elements<P: Policy + Send + 'static>() {
     writer.join().unwrap();
 }
 
-fn thread_slices<P: Policy + Send + 'static>() {
+fn thread_slices<P: ProducerPolicy + Send + 'static>() {
     const COUNT: usize = 1000_000;
     let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
 
@@ -102,7 +102,7 @@ impl OddSizedType {
 
 // Pushes of 1 to 40 elements, some spanning several lines, and a flush after every 8th push,
 // which leaves a line partly visible.
-fn thread_odd_sized_elements<P: Policy + Send + 'static>() {
+fn thread_odd_sized_elements<P: ProducerPolicy + Send + 'static>() {
     const COUNT: u32 = 300_000;
     let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1, P>::new(40);
 

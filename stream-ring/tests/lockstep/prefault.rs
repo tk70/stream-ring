@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::slice;
 
-use stream_ring::lockstep::{Consumer, Performance, Policy, StreamRing, Visibility};
+use stream_ring::lockstep::{Consumer, Performance, ProducerPolicy, StreamRing, Visibility};
 
 // The whole ring of `channel`, slot 0 first, as `RawChannel` points at it.
 fn whole_ring<T: Copy, const N: usize>(consumer: &mut Consumer<T, N>, channel: usize) -> Vec<T> {
@@ -33,7 +33,7 @@ fn every_slot_holds_fill() {
     holds_fill::<[u64; 16], 1>(3, [9; 16]); // a line each
 }
 
-fn starts_empty<P: Policy>() {
+fn starts_empty<P: ProducerPolicy>() {
     let (mut producer, mut consumer) = StreamRing::<f32, 2, P>::new_prefaulted(100, 7.0);
     let capacity = producer.capacity();
     assert_eq!(capacity, 128);

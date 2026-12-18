@@ -92,6 +92,21 @@ impl RingPtr {
             )
         }
     }
+
+    /// The `len` bytes from stream position `position`, as where each run starts and its length:
+    /// the second run, from the ring start, is empty unless they wrap. Pointers, not slices as
+    /// [`slices`](Self::slices) gives, so what they reach stays the whole ring: a policy may touch
+    /// the rest of a line a run starts inside.
+    #[inline]
+    pub(crate) fn runs(&self, position: u64, len: u64) -> [(*const u8, usize); 2] {
+        debug_assert!(len <= self.capacity());
+        let start = position & self.mask;
+        let first = len.min(self.capacity() - start);
+        [
+            (self.base.wrapping_add(start as usize), first as usize),
+            (self.base, (len - first) as usize),
+        ]
+    }
 }
 
 /// The element of `T` at stream position `position`.

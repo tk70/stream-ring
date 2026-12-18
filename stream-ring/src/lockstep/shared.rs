@@ -6,7 +6,7 @@ use crate::ring::{Ring, RingPtr};
 
 // Positions are in bytes. `head` can end inside an element, and the consumer reads only the
 // whole elements before it.
-// `pub` only so `Policy` can name it; the module is private.
+// `pub` only so `ProducerPolicy` can name it; the module is private.
 pub struct Shared<const N: usize> {
     pub(crate) rings: [Ring; N], // all of one length
     pub(crate) head: CachePadded<AtomicU64>,

@@ -45,7 +45,7 @@ pub trait Consumer<T>: Send {
 // has.
 pub struct StreamRing<P>(PhantomData<P>);
 
-pub trait Policy: lockstep::Policy + Send {
+pub trait Policy: lockstep::ProducerPolicy + Send {
     const NAME: &str;
 }
 

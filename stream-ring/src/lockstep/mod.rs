@@ -1,4 +1,5 @@
-mod policy;
+mod consumer_policy;
+mod producer_policy;
 mod raw_consumer;
 mod raw_producer;
 mod shared;
@@ -12,18 +13,28 @@ use crate::line::{self, line_of};
 use crate::ring::{self, elements};
 
 pub use crate::ring::RawChannel;
-pub use policy::{Performance, Policy, Visibility};
+pub use consumer_policy::{
+    Auto, ConsumerPolicy, FlushAfter, FlushLagged, Memcpy, NtLoad, PrefetchNt,
+};
+pub use producer_policy::{Performance, ProducerPolicy, Visibility};
 
 const fn elem_bytes<T, const N: usize>() -> u64 {
     assert!(N > 0);
     line::elem_bytes::<T>()
 }
 
-pub struct StreamRing<T: Copy, const N: usize, P: Policy = Visibility>(PhantomData<(T, P)>);
+/// Makes the two ends of a ring of `N` channels of `T`. `P` decides when the producer's pushes
+/// become visible, `C` how the consumer reads them out.
+pub struct StreamRing<
+    T: Copy,
+    const N: usize,
+    P: ProducerPolicy = Visibility,
+    C: ConsumerPolicy = Auto,
+>(PhantomData<(T, P, C)>);
 
-impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
+impl<T: Copy, const N: usize, P: ProducerPolicy, C: ConsumerPolicy> StreamRing<T, N, P, C> {
     #[allow(clippy::new_ret_no_self)]
-    pub fn new(capacity: usize) -> (Producer<T, N, P>, Consumer<T, N>) {
+    pub fn new(capacity: usize) -> (Producer<T, N, P>, Consumer<T, N, C>) {
         Self::split(Self::shared(capacity))
     }
 
@@ -34,7 +45,7 @@ impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
     /// [`RawChannel`] points at is initialized, not only its chunk. The stores are non-temporal:
     /// the rings don't end up in the cache. `T` must be a power of two in size, as for
     /// [`ReadChunk::as_raw`]: other elements have no fixed slots in the ring.
-    pub fn new_prefaulted(capacity: usize, fill: T) -> (Producer<T, N, P>, Consumer<T, N>) {
+    pub fn new_prefaulted(capacity: usize, fill: T) -> (Producer<T, N, P>, Consumer<T, N, C>) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let mut shared = Self::shared(capacity);
         shared.fill(&line_of(fill));
@@ -48,7 +59,7 @@ impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
         shared::Shared::new(bytes)
     }
 
-    fn split(shared: shared::Shared<N>) -> (Producer<T, N, P>, Consumer<T, N>) {
+    fn split(shared: shared::Shared<N>) -> (Producer<T, N, P>, Consumer<T, N, C>) {
         let shared = Arc::new(shared);
         let producer = Producer {
             raw: raw_producer::Producer::new(shared.clone()),
@@ -62,12 +73,12 @@ impl<T: Copy, const N: usize, P: Policy> StreamRing<T, N, P> {
     }
 }
 
-pub struct Producer<T: Copy, const N: usize, P: Policy = Visibility> {
+pub struct Producer<T: Copy, const N: usize, P: ProducerPolicy = Visibility> {
     raw: raw_producer::Producer<N, P>,
     _t: PhantomData<T>,
 }
 
-impl<T: Copy, const N: usize, P: Policy> Producer<T, N, P> {
+impl<T: Copy, const N: usize, P: ProducerPolicy> Producer<T, N, P> {
     const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
     pub fn push(&mut self, value: [T; N]) -> bool {
@@ -115,20 +126,26 @@ impl<T: Copy, const N: usize, P: Policy> Producer<T, N, P> {
     }
 }
 
-pub struct Consumer<T: Copy, const N: usize> {
-    raw: raw_consumer::Consumer<N>,
+/// The reading end. `C`, the [`ConsumerPolicy`], decides how it reads the ring, and what it
+/// leaves of it in the cache.
+pub struct Consumer<T: Copy, const N: usize, C: ConsumerPolicy = Auto> {
+    raw: raw_consumer::Consumer<N, C>,
     _t: PhantomData<T>,
 }
 
-impl<T: Copy, const N: usize> Consumer<T, N> {
+impl<T: Copy, const N: usize, C: ConsumerPolicy> Consumer<T, N, C> {
     const ELEM_BYTES: u64 = elem_bytes::<T, N>();
 
+    /// Pops the oldest element, if there is one. Read with plain loads, then handed to the
+    /// policy's [`before_release`](ConsumerPolicy::before_release).
     pub fn pop(&mut self) -> Option<[T; N]> {
         let value = self.peek()?;
-        self.release(1);
+        self.release_read(1);
         Some(value)
     }
 
+    /// The oldest element, if there is one, left in place. Read with plain loads, whatever the
+    /// policy.
     pub fn peek(&self) -> Option<[T; N]> {
         if self.is_empty() {
             return None;
@@ -151,7 +168,8 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         count
     }
 
-    pub fn read_chunk(&mut self, n: usize) -> Option<ReadChunk<'_, T, N>> {
+    /// The oldest `n` elements, read in place, if there are that many.
+    pub fn read_chunk(&mut self, n: usize) -> Option<ReadChunk<'_, T, N, C>> {
         if n > self.slots() {
             return None;
         }
@@ -179,10 +197,9 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
 
     // The caller checked `slots`, whose Acquire load of `head` orders the reads.
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
-        let tail = self.raw.tail();
         for (channel, out) in output.iter_mut().enumerate() {
             // SAFETY: published, and only the producer writes, past `head`.
-            unsafe { ring::read_into(self.raw.ring(channel), tail, &mut out[..count]) };
+            unsafe { self.raw.copy(channel, &mut out[..count]) };
         }
         self.release(count);
     }
@@ -193,20 +210,28 @@ impl<T: Copy, const N: usize> Consumer<T, N> {
         unsafe { ring::read_element(self.raw.ring(channel), self.raw.tail()) }
     }
 
+    // For elements copied out with `pop_into`.
     fn release(&mut self, count: usize) {
         self.raw.release(count as u64 * Self::ELEM_BYTES);
     }
+
+    // For elements read any other way.
+    fn release_read(&mut self, count: usize) {
+        self.raw.release_read(count as u64 * Self::ELEM_BYTES);
+    }
 }
 
-pub struct ReadChunk<'a, T: Copy, const N: usize> {
-    consumer: &'a mut Consumer<T, N>,
+/// The oldest elements, read in place by the user's own loads, so the policy changes nothing
+/// about how they're loaded: it gets them only when they're committed.
+pub struct ReadChunk<'a, T: Copy, const N: usize, C: ConsumerPolicy = Auto> {
+    consumer: &'a mut Consumer<T, N, C>,
     len: usize,
 }
 
-impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
+impl<T: Copy, const N: usize, C: ConsumerPolicy> ReadChunk<'_, T, N, C> {
     pub fn as_slices(&self, channel: usize) -> (&[T], &[T]) {
         const { assert!(size_of::<T>().is_power_of_two()) };
-        let bytes = self.len as u64 * Consumer::<T, N>::ELEM_BYTES;
+        let bytes = self.len as u64 * Consumer::<T, N, C>::ELEM_BYTES;
         let raw = &self.consumer.raw;
         // SAFETY: the chunk was published, and borrows the consumer, so it isn't released.
         let (first, second) = unsafe { raw.ring(channel).slices(raw.tail(), bytes) };
@@ -227,13 +252,16 @@ impl<T: Copy, const N: usize> ReadChunk<'_, T, N> {
         self.len == 0
     }
 
+    /// Pops the first `n` elements of the chunk, after handing them to the policy's
+    /// [`before_release`](ConsumerPolicy::before_release).
     pub fn commit(self, n: usize) {
         assert!(n <= self.len, "cannot commit more than the chunk holds");
-        self.consumer.release(n);
+        self.consumer.release_read(n);
     }
 
+    /// Pops the whole chunk, as [`commit`](Self::commit) does.
     pub fn commit_all(self) {
-        self.consumer.release(self.len);
+        self.consumer.release_read(self.len);
     }
 }
 
