@@ -150,7 +150,8 @@ impl<T: Copy, const N: usize, C: ConsumerPolicy> Consumer<T, N, C> {
         if self.is_empty() {
             return None;
         }
-        Some(array::from_fn(|channel| self.element(channel)))
+        let tail = self.raw.tail();
+        Some(array::from_fn(|channel| self.element(channel, tail)))
     }
 
     pub fn pop_entire_slice(&mut self, output: &mut [&mut [T]; N]) -> bool {
@@ -195,27 +196,24 @@ impl<T: Copy, const N: usize, C: ConsumerPolicy> Consumer<T, N, C> {
         self.raw.is_abandoned()
     }
 
-    // The caller checked `slots`, whose Acquire load of `head` orders the reads.
+    // The caller checked `slots`, whose Acquire load of `head` orders the reads. `tail` is loaded
+    // once for every channel and the release: the compiler doesn't merge atomic loads.
     fn pop_into(&mut self, output: &mut [&mut [T]; N], count: usize) {
+        let tail = self.raw.tail();
         for (channel, out) in output.iter_mut().enumerate() {
             // SAFETY: published, and only the producer writes, past `head`.
-            unsafe { self.raw.copy(channel, &mut out[..count]) };
+            unsafe { self.raw.copy(channel, tail, &mut out[..count]) };
         }
-        self.release(count);
+        self.raw.release(tail, count as u64 * Self::ELEM_BYTES);
     }
 
-    // The caller checked `slots`.
-    fn element(&self, channel: usize) -> T {
+    // The caller checked `slots`, and `tail` is the consumer's.
+    fn element(&self, channel: usize, tail: u64) -> T {
         // SAFETY: published, and only the producer writes, past `head`.
-        unsafe { ring::read_element(self.raw.ring(channel), self.raw.tail()) }
+        unsafe { ring::read_element(self.raw.ring(channel), tail) }
     }
 
-    // For elements copied out with `pop_into`.
-    fn release(&mut self, count: usize) {
-        self.raw.release(count as u64 * Self::ELEM_BYTES);
-    }
-
-    // For elements read any other way.
+    // For elements read any other way than with `pop_into`.
     fn release_read(&mut self, count: usize) {
         self.raw.release_read(count as u64 * Self::ELEM_BYTES);
     }

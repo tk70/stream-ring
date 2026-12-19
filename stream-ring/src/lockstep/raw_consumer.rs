@@ -46,30 +46,34 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
         abandoned::by_producer(&self.shared)
     }
 
-    /// Copies the elements from the tail of `channel` into `out` with the policy's `copy`: a run
-    /// on each side of the ring's end. Release them with [`release`](Self::release).
+    /// Copies the elements from `tail`, the current [`tail`](Self::tail), of `channel` into `out`
+    /// with the policy's `copy`: a run on each side of the ring's end, the second only if they
+    /// wrap. Release them with [`release`](Self::release).
     ///
     /// # Safety
     /// The bytes are published: `out` takes at most [`available`](Self::available) bytes, whose
     /// Acquire load of `head` came first.
     #[inline]
-    pub(crate) unsafe fn copy<T: Copy>(&self, channel: usize, out: &mut [T]) {
+    pub(crate) unsafe fn copy<T: Copy>(&self, channel: usize, tail: u64, out: &mut [T]) {
         let dst = out.as_mut_ptr().cast::<u8>();
         let [(first, first_len), (second, second_len)] =
-            self.rings[channel].runs(self.tail(), size_of_val(out) as u64);
+            self.rings[channel].runs(tail, size_of_val(out) as u64);
         // SAFETY: published runs of the ring, the caller's, which only the producer writes, and
         // only past `head`. `out` holds both back to back, and isn't in the ring.
         unsafe {
             C::copy(dst, first, first_len);
-            C::copy(dst.add(first_len), second, second_len);
+            if second_len > 0 {
+                C::copy(dst.add(first_len), second, second_len);
+            }
         }
     }
 
-    /// Releases `len` bytes copied out with [`copy`](Self::copy), which already did to them what
-    /// the policy does.
-    pub(crate) fn release(&mut self, len: u64) {
-        debug_assert!(len <= self.available());
-        let tail = self.tail();
+    /// Releases `len` bytes from `tail`, the current [`tail`](Self::tail), copied out with
+    /// [`copy`](Self::copy), which already did to them what the policy does. Taking the tail the
+    /// caller loaded spares a load: an atomic one, which the compiler never drops.
+    #[inline]
+    pub(crate) fn release(&mut self, tail: u64, len: u64) {
+        debug_assert!(tail == self.tail() && len <= self.available());
         self.shared.tail.0.store(tail + len, Ordering::Release);
     }
 
@@ -77,15 +81,16 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
     /// policy's `before_release` of them on each ring: before, while the producer can't write
     /// them yet.
     pub(crate) fn release_read(&mut self, len: u64) {
-        debug_assert!(len <= self.available());
         let tail = self.tail();
         for ring in &self.rings {
             for (src, run) in ring.runs(tail, len) {
-                // SAFETY: published runs of the ring, which the consumer holds until the release
-                // below.
-                unsafe { C::before_release(src, run) };
+                if run > 0 {
+                    // SAFETY: published runs of the ring, which the consumer holds until the
+                    // release below.
+                    unsafe { C::before_release(src, run) };
+                }
             }
         }
-        self.release(len);
+        self.release(tail, len);
     }
 }

@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | [`store_line`] | `MOVNTDQ`, the widest the build enables | `STNP` | plain stores |
 //! | [`fence`] | `SFENCE` | `DMB ISHST` | nothing |
-//! | [`load_bytes`] | plain loads, then `CLFLUSHOPT` if the CPU has it | plain loads, each line after `PRFM PLDL1STRM` | plain loads |
+//! | [`load_bytes`] | memcpy, then `CLFLUSHOPT` if the CPU has it | plain loads, each line after `PRFM PLDL1STRM` | plain loads |
 //! | [`copy_line`] | plain loads | plain loads | plain loads |
 //! | [`load_line_nt`] | `MOVNTDQA` in SSE4.1 builds, else plain loads | `LDNP` | plain loads |
 //! | [`prefetch_nt`] | `PREFETCHNTA` | `PRFM PLDL1STRM` | nothing |
@@ -50,8 +50,8 @@ pub fn fence() {
 /// Copies `len` bytes from `src` to `dst` the way stream-ring's consumer reads the ring, keeping
 /// what it reads out of the caches as far as the target allows.
 ///
-/// On x86_64, plain loads, and with `CLFLUSHOPT` (see [`can_flush`]) each line the copy reads to
-/// its end is evicted once the copy is done. A line the copy ends inside stays, for the copy that
+/// On x86_64, memcpy, and with `CLFLUSHOPT` (see [`can_flush`]) each line the copy reads to its
+/// end is evicted once the copy is done. A line the copy ends inside stays, for the copy that
 /// reads the rest of it. On aarch64, plain loads, each [`CACHE_LINE_BYTES`] line of `src`, aligned
 /// or not, right after a `PRFM PLDL1STRM` of it, which hints the line is read once. No hint
 /// reaches past the bytes copied.

@@ -57,52 +57,26 @@ pub(super) fn fence() {
 // differs from a plain load only on write-combining memory, and `PREFETCHNTA`, ahead of the
 // copy or right before each load, measured no different from plain loads. Without
 // `CLFLUSHOPT` nothing is evicted: `CLFLUSH` serializes, which slows the copy severalfold.
+//
+// The copy is memcpy: the flushes come after it, so it needs no lines of its own. glibc's picks
+// the CPU's widest copy at run time, where a build for the x86-64 baseline has only SSE2. Against
+// a copy of aligned lines with inline moves for the ends, on a Raptor Lake: as fast on a ring
+// read from memory, up to 7 times faster on the ends, and the consumer 7-9% faster in the
+// interleaved pollution bench. glibc stores a copy of 14 MiB or more there non-temporally, which
+// takes `dst` out of the caches.
 #[inline]
 pub(super) unsafe fn load_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
     if can_flush() {
-        unsafe { copy_lines::<true>(dst, src, len) };
-    } else {
-        unsafe { copy_lines::<false>(dst, src, len) };
-    }
-}
-
-/// `load_bytes`: plain loads up to `src`'s first line boundary, whole lines with aligned loads,
-/// then plain loads for the rest. With `FLUSH`, it then flushes each line it read to the end.
-///
-/// # Safety
-/// As `load_bytes`, and with `FLUSH` the CPU has `CLFLUSHOPT`.
-#[inline(always)]
-unsafe fn copy_lines<const FLUSH: bool>(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
-    // The first line to flush: the one `src` starts inside, which the copy reads to the end
-    // unless it ends first.
-    let mut flush = src.map_addr(|a| a & !(CACHE_LINE - 1));
-    // Bytes before the first line boundary.
-    let head = (src as usize).wrapping_neg() % CACHE_LINE;
-    if head > 0 {
-        if len < head {
-            return unsafe { copy_short(dst, src, len) };
-        }
-        unsafe {
-            copy_short(dst, src, head);
-            (dst, src) = (dst.add(head), src.add(head));
-        }
-        len -= head;
-    }
-    for _ in 0..len / CACHE_LINE {
-        unsafe {
-            copy_line(dst, src);
-            (dst, src) = (dst.add(CACHE_LINE), src.add(CACHE_LINE));
-        }
-    }
-    unsafe { copy_short(dst, src, len % CACHE_LINE) };
-    // The lines the copy read to the end: those before the one at `src`, which the tail, if any,
-    // ends inside.
-    if FLUSH {
-        while flush < src {
-            // SAFETY: only with `FLUSH`, so the CPU has `CLFLUSHOPT`. The line shares its page
-            // with bytes of the copy, so it's mapped.
-            unsafe { flush_line(flush) };
-            flush = flush.wrapping_add(CACHE_LINE);
+        // The lines the copy read to the end: from the one `src` starts inside, up to the one the
+        // copy ends inside, which stays for the copy that reads the rest of it.
+        let mut line = src.map_addr(|a| a & !(CACHE_LINE - 1));
+        let end = src.wrapping_add(len).map_addr(|a| a & !(CACHE_LINE - 1));
+        while line < end {
+            // SAFETY: the CPU has `CLFLUSHOPT`. The line shares its page with bytes of the copy,
+            // so it's mapped.
+            unsafe { flush_line(line) };
+            line = line.wrapping_add(CACHE_LINE);
         }
     }
 }
@@ -130,50 +104,6 @@ pub(super) unsafe fn copy_line(dst: *mut u8, src: *const u8) {
         for (i, quarter) in quarters.into_iter().enumerate() {
             _mm_storeu_si128(dst.add(i), quarter);
         }
-    }
-}
-
-/// Copies `len` bytes, under a line, widest moves first.
-///
-/// # Safety
-/// `src` is valid for reads and `dst` for writes of `len` bytes.
-#[inline(always)]
-unsafe fn copy_short(mut dst: *mut u8, mut src: *const u8, len: usize) {
-    debug_assert!(len < CACHE_LINE);
-    unsafe {
-        if len & 32 != 0 {
-            copy_as::<[u8; 32]>(&mut dst, &mut src);
-        }
-        if len & 16 != 0 {
-            copy_as::<u128>(&mut dst, &mut src);
-        }
-        if len & 8 != 0 {
-            copy_as::<u64>(&mut dst, &mut src);
-        }
-        if len & 4 != 0 {
-            copy_as::<u32>(&mut dst, &mut src);
-        }
-        if len & 2 != 0 {
-            copy_as::<u16>(&mut dst, &mut src);
-        }
-        if len & 1 != 0 {
-            copy_as::<u8>(&mut dst, &mut src);
-        }
-    }
-}
-
-/// Copies a `T` in one move, then moves both pointers past it. A `T` of `[u8; 16]` would also
-/// leave its value on the stack, which `u128` doesn't.
-///
-/// # Safety
-/// `src` is valid for reads and `dst` for writes of `size_of::<T>()` bytes.
-#[inline(always)]
-unsafe fn copy_as<T>(dst: &mut *mut u8, src: &mut *const u8) {
-    unsafe {
-        let value = src.cast::<T>().read_unaligned();
-        dst.cast::<T>().write_unaligned(value);
-        *dst = dst.add(size_of::<T>());
-        *src = src.add(size_of::<T>());
     }
 }
 
@@ -230,12 +160,17 @@ static CLFLUSHOPT: AtomicU8 = AtomicU8::new(0);
 #[inline]
 pub(super) fn can_flush() -> bool {
     match CLFLUSHOPT.load(Ordering::Relaxed) {
-        0 => {
-            // CPUID leaf 7, subleaf 0: EBX bit 23.
-            let has = __get_cpuid_max(0).0 >= 7 && __cpuid_count(7, 0).ebx & (1 << 23) != 0;
-            CLFLUSHOPT.store(1 + u8::from(has), Ordering::Relaxed);
-            has
-        }
+        0 => detect_clflushopt(),
         known => known == 2,
     }
+}
+
+// The first call's check, out of line: inlined, its `CPUID`s doubled the size of every caller.
+#[cold]
+#[inline(never)]
+fn detect_clflushopt() -> bool {
+    // CPUID leaf 7, subleaf 0: EBX bit 23.
+    let has = __get_cpuid_max(0).0 >= 7 && __cpuid_count(7, 0).ebx & (1 << 23) != 0;
+    CLFLUSHOPT.store(1 + u8::from(has), Ordering::Relaxed);
+    has
 }

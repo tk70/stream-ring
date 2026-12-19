@@ -154,21 +154,18 @@ impl ConsumerPolicy for FlushLagged {
     }
 }
 
-/// Plain loads of the whole run, then a flush of every ring line it read to its end. A flushing
-/// policy, as [`ConsumerPolicy`] describes.
+/// The whole run copied as [`Memcpy`] does, then a flush of every ring line it read to its end:
+/// the flushes come after every load, so the copy needs no lines of its own. A flushing policy,
+/// as [`ConsumerPolicy`] describes.
 pub struct FlushAfter;
 
 impl ConsumerPolicy for FlushAfter {
     #[inline]
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
-        if !nt::can_flush() {
-            // SAFETY: the caller's.
-            return unsafe { Memcpy::copy(dst, src, len) };
-        }
-        // SAFETY: the caller's, and the line `src` is in is the run's first.
+        // SAFETY: the caller's.
         unsafe {
-            copy_run::<Plain>(dst, src, len, |_| {});
-            flush_ring_lines(line_start(src), src.wrapping_add(len));
+            ptr::copy_nonoverlapping(src, dst, len);
+            flush_read(src, len);
         }
     }
 
@@ -276,8 +273,8 @@ unsafe fn copy_run<L: Loads>(
     }
 }
 
-/// What the flushing policies do before releasing a run they didn't copy: flush every ring line
-/// it reaches the end of.
+/// Flushes every ring line the run reaches the end of, where the CPU can flush: what the flushing
+/// policies do before releasing a run they didn't copy, and [`FlushAfter`] after its copy.
 ///
 /// # Safety
 /// `src..src + len` is a run of a ring.
