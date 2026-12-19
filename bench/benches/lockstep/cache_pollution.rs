@@ -16,7 +16,7 @@ use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
-const SLICE_WORDS: usize = 32; // 1 KiB slices
+const SLICE_WORDS: usize = 32 * 8; // 8 KiB slices
 const WARM_UP: Duration = Duration::from_millis(10);
 
 // Printed before the runs.

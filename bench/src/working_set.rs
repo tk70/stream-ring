@@ -6,6 +6,10 @@
 #[repr(C, align(32))]
 pub struct Word(pub [u64; 4]);
 
+// Inline, so a sum over a slice is one vectorized loop. Called across crates, it was a call per
+// word: a loop whose speed hung on where it landed, which moved with any change to stream-ring's
+// code size, by as much as the policies the benches compare.
+#[inline]
 pub fn add_word(sum: u64, word: &Word) -> u64 {
     word.0.iter().fold(sum, |sum, &v| sum.wrapping_add(v))
 }
