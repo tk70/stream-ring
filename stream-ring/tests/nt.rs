@@ -1,8 +1,10 @@
-// Through the public functions only, so the same tests run on every target.
+#![allow(missing_docs)]
+
+// The `nt` primitives, through their public functions, so the same tests run on every target.
 
 use core::ptr;
 
-use super::*;
+use stream_ring::nt::*;
 
 #[repr(align(128))]
 struct Lines([u8; 4 * 64]);

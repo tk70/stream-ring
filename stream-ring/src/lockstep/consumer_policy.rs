@@ -205,7 +205,7 @@ struct Prefetched;
 impl Loads for Prefetched {
     #[inline(always)]
     fn before(src: *const u8) {
-        prefetch(src);
+        nt::prefetch_nt(src);
     }
 }
 
@@ -309,8 +309,8 @@ unsafe fn flush_ring_line(line: *const u8) {
     // SAFETY: the caller checked `can_flush`. Both are in the ring line, so in the ring's
     // allocation.
     unsafe {
-        flush(line);
-        flush(line.wrapping_add(CACHE_LINE));
+        nt::flush_line(line);
+        nt::flush_line(line.wrapping_add(CACHE_LINE));
     }
 }
 
@@ -319,25 +319,3 @@ unsafe fn flush_ring_line(line: *const u8) {
 fn line_start(p: *const u8) -> *const u8 {
     p.map_addr(|a| a & !(LINE - 1))
 }
-
-// Every hint and flush the policies issue goes through these two, so the tests can see where.
-
-#[inline(always)]
-fn prefetch(p: *const u8) {
-    #[cfg(test)]
-    tests::issued(tests::Op::Prefetch, p);
-    nt::prefetch_nt(p);
-}
-
-/// # Safety
-/// As [`nt::flush_line`].
-#[inline(always)]
-unsafe fn flush(p: *const u8) {
-    #[cfg(test)]
-    tests::issued(tests::Op::Flush, p);
-    // SAFETY: the caller's.
-    unsafe { nt::flush_line(p) };
-}
-
-#[cfg(test)]
-mod tests;

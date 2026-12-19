@@ -5,6 +5,7 @@ use stream_ring::lockstep::{
     Auto, Consumer, ConsumerPolicy, FlushAfter, FlushLagged, Memcpy, NtLoad, PrefetchNt, ReadChunk,
     StreamRing, Visibility,
 };
+use stream_ring::nt;
 
 use crate::model::{check_slices, model_with, skip_slices};
 
@@ -57,9 +58,45 @@ fn flush_after() {
 }
 
 fn round_trip<C: ConsumerPolicy>() {
+    copies_exactly::<C>();
     across_the_end::<C>();
     models::<C>();
     threads::<C>();
+}
+
+// A ring line, and four of them aligned as a ring's are.
+const LINE: usize = nt::LINE_BYTES;
+const _: () = assert!(LINE == 128);
+#[repr(align(128))]
+struct Lines([u8; 4 * LINE]);
+
+// The policy's hooks on runs of a buffer laid out as a ring is, from every offset in a ring line,
+// every length up to three lines: `copy` writes exactly the bytes asked for, and nothing around
+// them, and `before_release` changes no byte.
+fn copies_exactly<C: ConsumerPolicy>() {
+    let mut src = Lines([0; 4 * LINE]);
+    for (i, byte) in src.0.iter_mut().enumerate() {
+        *byte = (i % 255 + 1) as u8; // never 0, the untouched value
+    }
+    let numbered = src.0;
+    let base = src.0.as_ptr();
+    for at in 0..LINE {
+        for len in 0..=3 * LINE {
+            for dst_at in [0, 3] {
+                let mut dst = Lines([0; 4 * LINE]);
+                // SAFETY: a run inside `src`, whose lines are aligned as a ring's, into `dst`.
+                unsafe { C::copy(dst.0[dst_at..].as_mut_ptr(), base.add(at), len) };
+                let case = format!("copy at {at}, len {len}, to {dst_at}");
+                assert_eq!(dst.0[dst_at..][..len], src.0[at..][..len], "{case}");
+                let (before, rest) = dst.0.split_at(dst_at);
+                let around = before.iter().chain(&rest[len..]);
+                assert!(around.into_iter().all(|&b| b == 0), "{case}");
+            }
+            // SAFETY: as above.
+            unsafe { C::before_release(base.add(at), len) };
+            assert_eq!(src.0, numbered, "release at {at}, len {len}");
+        }
+    }
 }
 
 // The model's random pushes, pops, slices and chunk commits, with elements that tile lines and

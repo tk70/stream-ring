@@ -130,6 +130,3 @@ cfg_select! {
         use fallback as imp;
     }
 }
-
-#[cfg(test)]
-mod tests;
