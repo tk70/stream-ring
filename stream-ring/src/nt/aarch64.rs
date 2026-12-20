@@ -29,6 +29,32 @@ pub(super) unsafe fn store_line(dst: *mut u8, src: *const u8) {
 }
 
 #[inline(always)]
+pub(super) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
+    use core::arch::aarch64::uint8x16_t;
+    // SAFETY: the caller's: `src` holds a line.
+    let q: [uint8x16_t; 8] =
+        core::array::from_fn(|k| unsafe { ptr::read_unaligned(src.add(16 * k).cast()) });
+    unsafe {
+        asm!(
+            "stnp {0:q}, {1:q}, [{dst}]",
+            "stnp {2:q}, {3:q}, [{dst}, #32]",
+            "stnp {4:q}, {5:q}, [{dst}, #64]",
+            "stnp {6:q}, {7:q}, [{dst}, #96]",
+            in(vreg) q[0],
+            in(vreg) q[1],
+            in(vreg) q[2],
+            in(vreg) q[3],
+            in(vreg) q[4],
+            in(vreg) q[5],
+            in(vreg) q[6],
+            in(vreg) q[7],
+            dst = in(reg) dst,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[inline(always)]
 pub(super) fn fence() {
     unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
 }

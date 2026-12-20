@@ -174,3 +174,9 @@ fn detect_clflushopt() -> bool {
     CLFLUSHOPT.store(1 + u8::from(has), Ordering::Relaxed);
     has
 }
+
+// The intrinsics take values, so the compiler can already forward a local line to them.
+#[inline(always)]
+pub(super) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
+    unsafe { store_line(dst, src) }
+}

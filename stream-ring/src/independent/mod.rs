@@ -17,6 +17,11 @@ pub use crate::ring::RawChannel;
 /// [`Producer::release`] or [`Producer::flush`], and the consumer's pops free room for the
 /// producer at [`Consumer::release`]. Both ends load the other's cursor of a channel only when what
 /// they last loaded isn't enough.
+///
+/// `T` must have no padding: every byte of it initialized, as in `f32`, `[f32; 8]` or a
+/// `#[repr(C)]` struct of such fields with no gaps. Lines of elements go to the ring through
+/// vector registers, and a padding byte, uninitialized, in a vector value is undefined behaviour.
+/// The compiler can't check this.
 pub struct StreamRing<T: Copy>(PhantomData<T>);
 
 impl<T: Copy> StreamRing<T> {
@@ -77,6 +82,10 @@ impl<T: Copy> StreamRing<T> {
 
 /// The writing end. Pushes stay with the producer until [`release`](Self::release) or
 /// [`flush`](Self::flush). Dropping it flushes.
+///
+/// A push or write that doesn't fit releases, so the consumer can free the room it needs, and
+/// flushes the channel's staged bytes too if it wouldn't fit even once the consumer drained the
+/// channel: they hold room nothing else frees.
 pub struct Producer<T: Copy> {
     raw: raw_producer::Producer,
     _t: PhantomData<T>,
@@ -86,6 +95,7 @@ impl<T: Copy> Producer<T> {
     const ELEM_BYTES: u64 = elem_bytes::<T>();
 
     /// Pushes `value` to `channel`. False, pushing nothing, when it doesn't fit.
+    #[inline]
     pub fn push(&mut self, channel: usize, value: T) -> bool {
         if const { Self::ELEM_BYTES.is_power_of_two() } {
             // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
@@ -96,24 +106,67 @@ impl<T: Copy> Producer<T> {
     }
 
     /// Pushes all of `input` to `channel`. False, pushing nothing, when it doesn't all fit.
-    ///
-    /// Staged bytes, up to a line less one, hold room until a [`flush`](Self::flush). With
-    /// [`release`](Self::release) alone, a push that needs more than the rest of the ring can keep
-    /// failing however much the consumer pops.
+    #[inline]
     pub fn push_entire_slice(&mut self, channel: usize, input: &[T]) -> bool {
         // SAFETY: `input` has `input.len()` elements.
         unsafe { self.raw.push(channel, input.as_ptr(), input.len()) }
     }
 
-    /// Pushes the front of `input` that fits to `channel`, and returns how many elements.
+    /// Pushes the front of `input` that fits to `channel`, and returns how many elements. When
+    /// none fits, it fails as a push does.
+    #[inline]
     pub fn push_partial_slice(&mut self, channel: usize, input: &[T]) -> usize {
         let room = self.raw.room_for(channel, size_of_val(input) as u64);
         let count = input.len().min((room / Self::ELEM_BYTES) as usize);
         if count != 0 {
             let pushed = self.push_entire_slice(channel, &input[..count]);
             debug_assert!(pushed);
+        } else if !input.is_empty() {
+            self.raw.failed(channel, Self::ELEM_BYTES);
         }
         count
+    }
+
+    /// Reserves room for `len` elements in `channel` and hands an [`Appender`] to `fill`, which
+    /// appends them, in segments, without a buffer between: each element goes straight to the
+    /// staging line, and each whole line from there to the ring with non-temporal stores. Returns
+    /// false, calling nothing, when they don't fit.
+    ///
+    /// `len` is the most `fill` may append; it may append fewer. `T` must be a power of two in
+    /// size, so an element never crosses a line. As with pushes, a [`release`](Self::release)
+    /// publishes the lines written so far: the consumer may see the front of a write before the
+    /// rest. If `fill` panics, the write is undone: what the consumer could see of it stays
+    /// unpublished, and later pushes take its place.
+    ///
+    /// ```
+    /// use stream_ring::independent::StreamRing;
+    ///
+    /// let (mut producer, _consumer) = StreamRing::<f32>::new(&[64]);
+    /// let (re, im) = ([1.0f64, 2.0], [3.0f64, 4.0]);
+    /// assert!(producer.write(0, 4, |w| {
+    ///     w.append_map(&re, |&v| v as f32);
+    ///     w.append_map(&im, |&v| v as f32);
+    /// }));
+    /// ```
+    #[inline]
+    pub fn write(
+        &mut self,
+        channel: usize,
+        len: usize,
+        fill: impl FnOnce(&mut Appender<'_, T>),
+    ) -> bool {
+        const { assert!(Self::ELEM_BYTES.is_power_of_two()) };
+        // SAFETY: a power of two, at most a line (checked by `elem_bytes`), and the `Appender`
+        // appends `T`s, at most `len`.
+        unsafe {
+            self.raw.write::<T>(channel, len, |channel| {
+                fill(&mut Appender {
+                    channel,
+                    left: len,
+                    _t: PhantomData,
+                })
+            })
+        }
     }
 
     /// Makes what was pushed to the channels visible to the consumer, behind a single fence.
@@ -154,6 +207,44 @@ impl<T: Copy> Producer<T> {
     /// Whether the consumer was dropped.
     pub fn is_abandoned(&self) -> bool {
         self.raw.is_abandoned()
+    }
+}
+
+/// Appends the elements a [`Producer::write`] reserved in its channel, in order, a segment per
+/// call.
+pub struct Appender<'a, T: Copy> {
+    channel: &'a mut raw_producer::Channel,
+    left: usize,
+    _t: PhantomData<T>,
+}
+
+impl<T: Copy> Appender<'_, T> {
+    /// Appends `n` elements, element `i` from `f(i)`, `i` counting from 0 in this segment.
+    ///
+    /// # Panics
+    /// If `n` is more than [`left`](Self::left).
+    #[inline(always)]
+    pub fn append_with(&mut self, n: usize, f: impl FnMut(usize) -> T) {
+        assert!(n <= self.left, "appending more than the write reserved");
+        self.left -= n;
+        // SAFETY: in the write's `fill`, with its `T`, and no more than it has left.
+        unsafe { self.channel.append(n, f) }
+    }
+
+    /// Appends an element made by `f` from each of `src`, in order.
+    ///
+    /// # Panics
+    /// If `src` is longer than [`left`](Self::left).
+    #[inline(always)]
+    pub fn append_map<S>(&mut self, src: &[S], mut f: impl FnMut(&S) -> T) {
+        // SAFETY: `append_with` asks for indices below `src.len()` only.
+        self.append_with(src.len(), |i| f(unsafe { src.get_unchecked(i) }))
+    }
+
+    /// Elements the write still has room for.
+    #[inline]
+    pub fn left(&self) -> usize {
+        self.left
     }
 }
 

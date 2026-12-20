@@ -1,4 +1,4 @@
-//! Measures whether stream-ring, under each policy, mitigates cache pollution when the producer
+//! Measures whether stream-ring, releasing before or after each push, mitigates cache pollution when the producer
 //! streams from its own working set, compared with rtrb: its producer stores are non-temporal, and
 //! its pops keep what they read out of the cache. The producer and the consumer run on cores of
 //! their own, which share the last-level cache. For each working set and ring:
@@ -18,10 +18,11 @@
 
 use std::hint;
 use std::time::{Duration, Instant};
-use stream_ring::lockstep;
 use stream_ring_bench::affinity::{self, Cpu};
 use stream_ring_bench::harness;
-use stream_ring_bench::ring::{Consumer, Producer, Ring, Rtrb, StreamRing};
+use stream_ring_bench::ring::{
+    Consumer, Producer, ReleaseAfter, ReleaseBefore, Ring, Rtrb, StreamRing,
+};
 use stream_ring_bench::working_set::{Word, WorkingSet, add_word};
 
 const ROUNDS: usize = 10;
@@ -60,8 +61,8 @@ fn main() {
     for _ in 0..ROUNDS {
         for mib in [1.0, 4.0, 12.0] {
             for r in [0.0, 0.5, 1.0] {
-                bench.run::<StreamRing<lockstep::Visibility>>(mib, r);
-                bench.run::<StreamRing<lockstep::Performance>>(mib, r);
+                bench.run::<StreamRing<ReleaseAfter>>(mib, r);
+                bench.run::<StreamRing<ReleaseBefore>>(mib, r);
                 bench.run::<Rtrb>(mib, r);
             }
         }
@@ -191,7 +192,7 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
             for k in 0..WARM_UP_ITERATIONS {
                 stream_half(&mut producer, k);
             }
-            // The last warm-up half, all of it: a policy may hold back the last push until the
+            // The last warm-up half, all of it: a release may hold back the last push until the
             // next, and the consumer waits for the whole half before the barrier.
             producer.flush();
             start.wait();

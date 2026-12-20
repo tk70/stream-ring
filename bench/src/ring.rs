@@ -1,5 +1,5 @@
-// The rings the benchmarks compare, through the same calls: stream-ring under each policy, and
-// rtrb.
+// The rings the benchmarks compare, through the same calls: stream-ring releasing before each
+// push, after it, or once every 64 pushes, and rtrb.
 
 use std::marker::PhantomData;
 use stream_ring::lockstep;
@@ -25,12 +25,16 @@ pub trait Producer<T>: Send {
     fn push(&mut self, value: T) -> bool;
     // False when the whole slice doesn't fit.
     fn push_entire_slice(&mut self, slice: &[T]) -> bool;
+    // `parts` back to back, as one unit, each element written by the ring's writer with no buffer
+    // between: stream-ring's `write`, rtrb's `write_chunk_uninit`. False, writing nothing, when
+    // they don't fit. Only power-of-two elements for stream-ring.
+    fn write<const S: usize>(&mut self, parts: [&[T]; S]) -> bool;
     fn flush(&mut self);
 }
 
 pub trait Consumer<T>: Send {
     // Elements it can pop now.
-    fn slots(&self) -> usize;
+    fn slots(&mut self) -> usize;
     fn pop(&mut self) -> Option<T>;
     // False, popping nothing, when `buffer` can't be filled.
     fn pop_entire_slice(&mut self, buffer: &mut [T]) -> bool;
@@ -42,59 +46,134 @@ pub trait Consumer<T>: Send {
 }
 
 // Non-temporal stores, and pops that keep what they read out of the cache. One channel, as rtrb
-// has.
-pub struct StreamRing<P>(PhantomData<P>);
+// has. Released around every push as `R` says.
+pub struct StreamRing<R>(PhantomData<R>);
 
-pub trait Policy: lockstep::ProducerPolicy + Send {
+// Where the producer releases. Before each push: the release waits only for the stores of the
+// pushes before it, and the newest push waits for the next release. After each push: the push is
+// visible at once if all its bytes are in the ring, and the release waits for its stores. A push
+// that ends in the staged line waits either way, until later pushes fill the line, so with small
+// pushes most releases find nothing new.
+pub trait Release: Send + 'static {
     const NAME: &str;
+    // Before each push, else after. Only when `EVERY` is 1.
+    const BEFORE: bool;
+    // Pushes per release, released before every `EVERY`th push: more than 1 batches them, as a
+    // producer releasing once per audio block does. A push that fails releases anyway, so with
+    // pushes that fill the ring in fewer than `EVERY`, the ring is released when full.
+    const EVERY: u32 = 1;
 }
 
-impl Policy for lockstep::Visibility {
-    const NAME: &str = "stream-ring<Visibility>";
+pub struct ReleaseEvery64;
+
+impl Release for ReleaseEvery64 {
+    const NAME: &str = "stream-ring<release every 64>";
+    const BEFORE: bool = true; // unused: `EVERY` decides
+    const EVERY: u32 = 64;
 }
 
-impl Policy for lockstep::Performance {
-    const NAME: &str = "stream-ring<Performance>";
+pub struct ReleaseAfter;
+
+impl Release for ReleaseAfter {
+    const NAME: &str = "stream-ring<release after>";
+    const BEFORE: bool = false;
 }
 
-impl<P: Policy> Ring for StreamRing<P> {
-    const NAME: &str = P::NAME;
-    type Producer<T: Copy + Send> = lockstep::Producer<T, 1, P>;
+pub struct ReleaseBefore;
+
+impl Release for ReleaseBefore {
+    const NAME: &str = "stream-ring<release before>";
+    const BEFORE: bool = true;
+}
+
+impl<R: Release> Ring for StreamRing<R> {
+    const NAME: &str = R::NAME;
+    type Producer<T: Copy + Send> = StreamRingProducer<T, R>;
     type Consumer<T: Copy + Send> = lockstep::Consumer<T, 1>;
 
     fn new<T: Copy + Send>(capacity: usize) -> (Self::Producer<T>, Self::Consumer<T>) {
-        lockstep::StreamRing::new(capacity)
+        let (producer, consumer) = lockstep::StreamRing::new(capacity);
+        (StreamRingProducer::new(producer), consumer)
     }
 
     fn new_prefaulted<T: Copy + Send>(
         capacity: usize,
         fill: T,
     ) -> (Self::Producer<T>, Self::Consumer<T>) {
-        lockstep::StreamRing::new_prefaulted(capacity, fill)
+        let (producer, consumer) = lockstep::StreamRing::new_prefaulted(capacity, fill);
+        (StreamRingProducer::new(producer), consumer)
     }
 }
 
-// `Type::method` paths name the inherent methods, which win over these of the same name.
-impl<T: Copy + Send, P: Policy> Producer<T> for lockstep::Producer<T, 1, P> {
+// A stream-ring producer that releases around each push as `R` says.
+pub struct StreamRingProducer<T: Copy, R> {
+    producer: lockstep::Producer<T, 1>,
+    pushes: u32, // since the last release, when `R::EVERY` batches them
+    _release: PhantomData<R>,
+}
+
+impl<T: Copy, R: Release> StreamRingProducer<T, R> {
+    fn new(producer: lockstep::Producer<T, 1>) -> Self {
+        Self {
+            producer,
+            pushes: 0,
+            _release: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn released(&mut self, push: impl FnOnce(&mut lockstep::Producer<T, 1>) -> bool) -> bool {
+        if R::EVERY > 1 {
+            self.pushes += 1;
+            if self.pushes == R::EVERY {
+                self.pushes = 0;
+                self.producer.release();
+            }
+        } else if R::BEFORE {
+            self.producer.release();
+        }
+        let pushed = push(&mut self.producer);
+        if !R::BEFORE && R::EVERY == 1 {
+            self.producer.release();
+        }
+        pushed
+    }
+}
+
+impl<T: Copy + Send, R: Release> Producer<T> for StreamRingProducer<T, R> {
     fn capacity(&self) -> usize {
-        lockstep::Producer::capacity(self)
+        self.producer.capacity()
     }
 
+    #[inline]
     fn push(&mut self, value: T) -> bool {
-        lockstep::Producer::push(self, [value])
+        self.released(|producer| producer.push([value]))
     }
 
+    #[inline]
     fn push_entire_slice(&mut self, slice: &[T]) -> bool {
-        lockstep::Producer::push_entire_slice(self, &[slice])
+        self.released(|producer| producer.push_entire_slice(&[slice]))
+    }
+
+    #[inline]
+    fn write<const S: usize>(&mut self, parts: [&[T]; S]) -> bool {
+        let len = parts.iter().map(|part| part.len()).sum();
+        self.released(|producer| {
+            producer.write(len, |w| {
+                for part in parts {
+                    w.append_map(part, |&value| [value]);
+                }
+            })
+        })
     }
 
     fn flush(&mut self) {
-        lockstep::Producer::flush(self);
+        self.producer.flush();
     }
 }
 
 impl<T: Copy + Send> Consumer<T> for lockstep::Consumer<T, 1> {
-    fn slots(&self) -> usize {
+    fn slots(&mut self) -> usize {
         lockstep::Consumer::slots(self)
     }
 
@@ -163,12 +242,40 @@ impl<T: Copy + Send> Producer<T> for rtrb::Producer<T> {
         rtrb::Producer::push_entire_slice(self, slice).is_ok()
     }
 
+    // Each part written element by element into the chunk's two slices, split where the ring
+    // wraps: rtrb's writer at its best, with no iterator between.
+    #[inline]
+    fn write<const S: usize>(&mut self, parts: [&[T]; S]) -> bool {
+        let len = parts.iter().map(|part| part.len()).sum();
+        let Ok(mut chunk) = self.write_chunk_uninit(len) else {
+            return false;
+        };
+        let (first, second) = chunk.as_mut_slices();
+        let first_len = first.len();
+        let mut at = 0;
+        for part in parts {
+            let split = part.len().min(first_len.saturating_sub(at));
+            let (head, tail) = part.split_at(split);
+            for (slot, &value) in first[at.min(first_len)..][..split].iter_mut().zip(head) {
+                slot.write(value);
+            }
+            let second_at = (at + split).saturating_sub(first_len);
+            for (slot, &value) in second[second_at..][..tail.len()].iter_mut().zip(tail) {
+                slot.write(value);
+            }
+            at += part.len();
+        }
+        // SAFETY: every slot of the chunk written above.
+        unsafe { chunk.commit_all() };
+        true
+    }
+
     // Every push is published already.
     fn flush(&mut self) {}
 }
 
 impl<T: Copy + Send> Consumer<T> for rtrb::Consumer<T> {
-    fn slots(&self) -> usize {
+    fn slots(&mut self) -> usize {
         rtrb::Consumer::slots(self)
     }
 

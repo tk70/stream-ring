@@ -274,6 +274,59 @@ fn push_entire_slice_too_large() {
 }
 
 #[test]
+fn write_appends_segments_in_order() {
+    let (mut producer, mut consumer) = StreamRing::<f32>::new(&[64, 64]);
+    let (re, im) = ([1.0f64, 2.0, 3.0], [4.0f64, 5.0, 6.0]);
+    assert!(producer.write(1, 7, |w| {
+        w.append_map(&re, |&v| v as f32);
+        w.append_with(1, |_| 0.5);
+        w.append_map(&im, |&v| v as f32);
+        assert_eq!(w.left(), 0);
+    }));
+    producer.flush();
+
+    assert_eq!(consumer.slots(0), 0);
+    let mut output = [0.0; 7];
+    assert!(consumer.pop_entire_slice(1, &mut output));
+    assert_eq!(output, [1.0, 2.0, 3.0, 0.5, 4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn write_too_large_calls_nothing() {
+    let (mut producer, mut consumer) = StreamRing::<f32>::new(&[64]);
+    assert!(producer.push_entire_slice(0, &[1.0; 62]));
+    assert!(!producer.write(0, 3, |_| panic!("called for a write that doesn't fit")));
+    assert_eq!(producer.slots(0), 2);
+
+    // Reserving more than it appends: the room left over stays free.
+    assert!(producer.write(0, 2, |w| w.append_with(1, |_| 2.0)));
+    assert_eq!(producer.slots(0), 1);
+    producer.flush();
+    assert_eq!(consumer.slots(0), 63);
+}
+
+// Whole lines of a write reach the ring as they fill, so a release publishes them, and the staged
+// rest waits for a flush.
+#[test]
+fn release_publishes_whole_lines_of_a_write() {
+    let (mut producer, mut consumer) = StreamRing::<u32>::new(&[256]);
+    assert!(producer.write(0, 70, |w| w.append_with(70, |i| i as u32)));
+    producer.release();
+    assert_eq!(consumer.slots(0), 64);
+    producer.flush();
+    let mut output = [0; 70];
+    assert!(consumer.pop_entire_slice(0, &mut output));
+    assert!(output.iter().enumerate().all(|(i, &v)| v == i as u32));
+}
+
+#[test]
+#[should_panic = "appending more than the write reserved"]
+fn write_appending_more_than_reserved_panics() {
+    let (mut producer, _consumer) = StreamRing::<f32>::new(&[64]);
+    producer.write(0, 2, |w| w.append_map(&[1.0, 2.0, 3.0], |&v| v));
+}
+
+#[test]
 fn push_partial_slice_fills_channel() {
     let (mut producer, mut consumer) = StreamRing::<f32>::new(&[64]);
     let input: Vec<f32> = (0..80).map(|i| i as f32).collect();
@@ -430,4 +483,44 @@ fn drain_after_abandoned() {
     }
     assert_eq!(output, [1, 2, 3]);
     writer.join().unwrap();
+}
+
+// A push that doesn't fit releases, so the consumer can free room: it sees the whole lines.
+#[test]
+fn failed_push_releases() {
+    let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64, 64]);
+    assert!(producer.push_entire_slice(1, &[1; 40]));
+    assert_eq!(consumer.slots(1), 0);
+    assert!(!producer.push_entire_slice(1, &[2; 30]));
+    assert_eq!(consumer.slots(1), 32);
+    // Its partial and single pushes fail the same way.
+    assert!(producer.push_entire_slice(0, &[3; 64]));
+    assert_eq!(producer.push_partial_slice(0, &[4; 5]), 0);
+    assert_eq!(consumer.slots(0), 64);
+}
+
+// A push that couldn't fit even in a drained channel, beside the staged bytes, flushes them too:
+// with `release` alone it would fail however much the consumer pops.
+#[test]
+fn failed_push_flushes_when_staged_bytes_take_its_room() {
+    let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64]);
+    assert!(producer.push_entire_slice(0, &[1; 40]));
+    producer.release();
+    let mut output = [0; 32];
+    assert!(consumer.pop_entire_slice(0, &mut output));
+    consumer.release();
+
+    // 8 staged, so a drained ring takes 56 more: 60 flushes them.
+    assert!(!producer.push_entire_slice(0, &[2; 60]));
+    assert_eq!(consumer.slots(0), 8);
+    let mut output = [0; 8];
+    assert!(consumer.pop_entire_slice(0, &mut output));
+    consumer.release();
+    assert!(producer.push_entire_slice(0, &[2; 60]));
+
+    // 56 fits beside them once drained: it only releases, and leaves them staged.
+    let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64]);
+    assert!(producer.push_entire_slice(0, &[1; 40]));
+    assert!(!producer.push_entire_slice(0, &[2; 56]));
+    assert_eq!(consumer.slots(0), 32);
 }

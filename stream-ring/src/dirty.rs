@@ -24,24 +24,17 @@ impl Dirty {
         }
     }
 
+    /// Unchecked: on every push and pop, whose caller already checked `channel`.
+    ///
+    /// # Safety
+    /// `channel` is below the channel count the set was made for.
     #[inline]
-    pub(crate) fn set(&mut self, channel: usize) {
+    pub(crate) unsafe fn set(&mut self, channel: usize) {
         let word = channel / u64::BITS as usize;
-        self.lines[word / WORDS_PER_LINE].0[word % WORDS_PER_LINE] |=
-            1 << (channel % u64::BITS as usize);
-    }
-
-    /// Whether no channel is in the set. Reads only the words that hold channels.
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        let mut any = 0;
-        for (l, line) in self.lines.iter().enumerate() {
-            let words = (self.words - l * WORDS_PER_LINE).min(WORDS_PER_LINE);
-            for word in &line.0[..words] {
-                any |= word;
-            }
-        }
-        any == 0
+        debug_assert!(word < self.words);
+        // SAFETY: the caller's: the word is one of the first `words`, which `lines` holds.
+        let line = unsafe { self.lines.get_unchecked_mut(word / WORDS_PER_LINE) };
+        line.0[word % WORDS_PER_LINE] |= 1 << (channel % u64::BITS as usize);
     }
 
     /// Calls `f` with every channel in the set, in order, and empties it. Reads only the words that
@@ -73,7 +66,8 @@ mod tests {
     fn drains_what_was_set_once_in_order() {
         let mut dirty = Dirty::new(2000);
         for channel in [1999, 0, 63, 64, 1023, 1024, 63] {
-            dirty.set(channel);
+            // SAFETY: below 2000.
+            unsafe { dirty.set(channel) };
         }
         let mut drained = Vec::new();
         dirty.drain(|channel| drained.push(channel));
@@ -81,17 +75,5 @@ mod tests {
 
         dirty.drain(|channel| panic!("{channel} drained twice"));
         Dirty::new(0).drain(|channel| panic!("{channel} in an empty set"));
-    }
-
-    #[test]
-    fn is_empty_until_a_channel_is_set_and_after_it_drains() {
-        assert!(Dirty::new(0).is_empty());
-        let mut dirty = Dirty::new(2000);
-        assert!(dirty.is_empty());
-        // The last channel's bit is in the second line.
-        dirty.set(1999);
-        assert!(!dirty.is_empty());
-        dirty.drain(|_| {});
-        assert!(dirty.is_empty());
     }
 }

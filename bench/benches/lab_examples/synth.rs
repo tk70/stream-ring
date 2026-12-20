@@ -29,7 +29,7 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Range, Sub};
 use std::process;
 use std::time::{Duration, Instant};
-use stream_ring::lockstep::{self, Performance};
+use stream_ring::lockstep;
 use stream_ring_bench::affinity::{self, Cpu};
 use stream_ring_bench::harness::{self, Start};
 
@@ -46,8 +46,10 @@ AudioThread: a block of 64 samples at 48 kHz every 1333.3 µs. A program cycle e
   (QDFT catch-up, peak trackers, program, controls), then each sample 2560 oscillators and a
   10 KiB frame of their signals pushed into the stream.
 GuiThread: wakes every 16.7 ms and pops every whole frame into a GPU buffer of 4800 frames.
-Streams of 4800 frames (0.1 s), prefaulted: stream-ring<Performance, Auto>, each frame staged and
-  pushed whole; rtrb, each frame written in place. No stream: the same threads, pushing nothing.
+Streams of 4800 frames (0.1 s), prefaulted. stream-ring<Auto>, released before each frame, each
+  frame written from the banks with `write`, a segment per bank, with no buffer between, as
+  Fission does. rtrb, each frame written in place, a memcpy per bank, and committed whole.
+  No stream: the same threads, pushing nothing.
 Cost: a stream's number minus no stream's; for a block, also as a % of no stream's.
 Time per block or wake, the wait left out; for a block, also as a % of its 1333.3 µs. Compare
   cycles: the clock falls as the chip warms, and the runs go one after another. IPC: instructions
@@ -146,10 +148,10 @@ fn main() {
         println!("No per-thread cycle counters here: time alone.\n");
     }
 
-    let mut records: [Option<Records>; 3] = Default::default();
+    let mut records: [Option<Records>; COLUMNS] = Default::default();
     for round in 1..=rounds {
         // Each round, the other way round.
-        let mut order = [0, 1, 2];
+        let mut order: [usize; COLUMNS] = array::from_fn(|index| index);
         if round % 2 == 0 {
             order.reverse();
         }
@@ -237,6 +239,8 @@ enum Column {
     Rtrb,
 }
 
+const COLUMNS: usize = Column::ALL.len();
+
 impl Column {
     const ALL: [Self; 3] = [Self::Off, Self::StreamRing, Self::Rtrb];
 
@@ -302,14 +306,13 @@ fn flush_denormals() {
     }
 }
 
-// stream-ring with its default consumer policy, Auto, prefaulted, so pushes fault no page in.
-fn stream_ring() -> (StreamRingProducer, lockstep::Consumer<F32Cluster, 1>) {
-    let (producer, consumer) = lockstep::StreamRing::<F32Cluster, 1, Performance>::new_prefaulted(
+// stream-ring with its default consumer policy, Auto, prefaulted, so writes fault no page in.
+fn stream_ring() -> (StreamRingWriter, lockstep::Consumer<F32Cluster, 1>) {
+    let (producer, consumer) = lockstep::StreamRing::<F32Cluster, 1>::new_prefaulted(
         FRAME * STREAM_FRAMES,
         F32Cluster::default(),
     );
-    let frame = boxed(|_| F32Cluster::default());
-    (StreamRingProducer { producer, frame }, consumer)
+    (StreamRingWriter { producer }, consumer)
 }
 
 // rtrb, written through once and drained, so pushes fault no page in.
@@ -535,7 +538,7 @@ trait FrameSink: Send {
 // Where the GuiThread pops frames from.
 trait FrameSource: Send {
     // Clusters it can pop now.
-    fn slots(&self) -> usize;
+    fn slots(&mut self) -> usize;
     // Pops the next `dst.len()` clusters into `dst`. They're there.
     fn pop_entire_slice(&mut self, dst: &mut [F32Cluster]);
 }
@@ -550,7 +553,7 @@ impl FrameSink for NoStream {
 }
 
 impl FrameSource for NoStream {
-    fn slots(&self) -> usize {
+    fn slots(&mut self) -> usize {
         0
     }
 
@@ -559,28 +562,28 @@ impl FrameSource for NoStream {
     }
 }
 
-// stream-ring: each frame put together in `frame`, then pushed whole. Never flushed: each push
-// publishes the ones before it.
-struct StreamRingProducer {
-    producer: lockstep::Producer<F32Cluster, 1, Performance>,
-    frame: Box<[F32Cluster; FRAME]>,
+// stream-ring: each frame written straight from the banks, a segment per bank, with `write`.
+// Never flushed: each write releases the frames before it first, whose stores have had a sample
+// to finish.
+struct StreamRingWriter {
+    producer: lockstep::Producer<F32Cluster, 1>,
 }
 
-impl FrameSink for StreamRingProducer {
+impl FrameSink for StreamRingWriter {
     #[inline]
     fn push(&mut self, banks: &[OscillatorBank; BANKS.len()]) -> bool {
-        let mut at = 0;
-        for bank in banks {
-            self.frame[at..at + bank.im.len()].copy_from_slice(&bank.im);
-            at += bank.im.len();
-        }
-        self.producer.push_entire_slice(&[&self.frame[..]])
+        self.producer.release();
+        self.producer.write(FRAME, |w| {
+            for bank in banks {
+                w.append_map(&bank.im, |&cluster| [cluster]);
+            }
+        })
     }
 }
 
 // `Type::method` paths name the inherent methods, which win over these of the same name.
 impl FrameSource for lockstep::Consumer<F32Cluster, 1> {
-    fn slots(&self) -> usize {
+    fn slots(&mut self) -> usize {
         lockstep::Consumer::slots(self)
     }
 
@@ -589,20 +592,43 @@ impl FrameSource for lockstep::Consumer<F32Cluster, 1> {
     }
 }
 
-// rtrb: each frame written straight into the ring, and committed whole.
+// rtrb: each frame written straight into the ring, a bank at a time, and committed whole. Each bank
+// is copied with one memcpy, split where the ring wraps, as rtrb's own `push_entire_slice` copies:
+// `fill_from_iter` over the banks would take each element through an `Option` on the stack.
 impl FrameSink for rtrb::Producer<F32Cluster> {
     #[inline]
     fn push(&mut self, banks: &[OscillatorBank; BANKS.len()]) -> bool {
-        let Ok(chunk) = self.write_chunk_uninit(FRAME) else {
+        let Ok(mut chunk) = self.write_chunk_uninit(FRAME) else {
             return false;
         };
-        chunk.fill_from_iter(banks.iter().flat_map(|bank| bank.im.iter().copied()));
+        let (first, second) = chunk.as_mut_slices();
+        let first_len = first.len();
+        let mut at = 0;
+        for bank in banks {
+            let src = &bank.im[..];
+            let split = src.len().min(first_len.saturating_sub(at));
+            let (head, tail) = src.split_at(split);
+            let second_at = (at + split).saturating_sub(first_len);
+            // SAFETY: inside the chunk, which these copies initialize, every slot once.
+            unsafe {
+                head.as_ptr().copy_to_nonoverlapping(
+                    first[at.min(first_len)..].as_mut_ptr().cast(),
+                    head.len(),
+                );
+                tail.as_ptr()
+                    .copy_to_nonoverlapping(second[second_at..].as_mut_ptr().cast(), tail.len());
+            }
+            at += src.len();
+        }
+        debug_assert_eq!(at, FRAME);
+        // SAFETY: every slot of the chunk was written above.
+        unsafe { chunk.commit_all() };
         true
     }
 }
 
 impl FrameSource for rtrb::Consumer<F32Cluster> {
-    fn slots(&self) -> usize {
+    fn slots(&mut self) -> usize {
         rtrb::Consumer::slots(self)
     }
 
@@ -1630,8 +1656,8 @@ struct Counted {
     ipc: f64,          // p50, of the wakes' own
 }
 
-// A table for each thread, a column for each of `records`: no stream's, stream-ring's, rtrb's.
-fn report(records: &[Records; 3]) {
+// A table for each thread, a column for each of `records`, in `Column::ALL`'s order.
+fn report(records: &[Records; COLUMNS]) {
     let each = |count: fn(&Records) -> usize| records.each_ref().map(count);
 
     let mut table = Comparison::new("AudioThread, per block", true);
@@ -1654,8 +1680,8 @@ fn report(records: &[Records; 3]) {
         each(|records| records.audio.blocks.allocator_calls as usize),
     );
     let faults = records.each_ref().map(|records| records.audio.page_faults);
-    if let [Some(off), Some(stream_ring), Some(rtrb)] = faults {
-        table.counts("page faults", [off, stream_ring, rtrb].map(|n| n as usize));
+    if faults.iter().all(Option::is_some) {
+        table.counts("page faults", faults.map(|n| n.unwrap() as usize));
     }
     println!("{}", table.table);
 
@@ -1693,8 +1719,7 @@ fn report(records: &[Records; 3]) {
     }
 }
 
-// A table with a row for each number: a column for each stream, then what stream-ring and rtrb
-// each cost.
+// A table with a row for each number: a column for each stream, then what each stream costs.
 struct Comparison {
     table: Table,
     block: bool, // the AudioThread's: times as a % of a block's too, and costs as a % of no stream's
@@ -1704,14 +1729,13 @@ impl Comparison {
     fn new(title: &str, block: bool) -> Self {
         let mut table = Table::new();
         table.load_style(UTF8_FULL.with_solid_inner_borders());
-        let header = [
-            title,
-            "no stream",
-            "stream-ring",
-            "rtrb",
-            "stream-ring cost",
-            "rtrb cost",
-        ];
+        let mut header = vec![title.to_string()];
+        header.extend(Column::ALL.map(|column| column.to_string()));
+        header.extend(
+            Column::ALL[1..]
+                .iter()
+                .map(|column| format!("{column} cost")),
+        );
         table.set_header(header);
         for column in table.column_iter_mut().skip(1) {
             column.set_cell_alignment(CellAlignment::Right);
@@ -1724,10 +1748,11 @@ impl Comparison {
     fn row(
         &mut self,
         label: String,
-        [off, stream_ring, rtrb]: [f64; 3],
+        numbers: [f64; COLUMNS],
         cell: impl Fn(f64) -> String,
         difference: impl Fn(f64) -> String,
     ) {
+        let off = numbers[0];
         let cost = |number: f64| match self.block {
             true => format!(
                 "{}  {:+.1} %",
@@ -1736,19 +1761,14 @@ impl Comparison {
             ),
             false => difference(number - off),
         };
-        let row = [
-            label,
-            cell(off),
-            cell(stream_ring),
-            cell(rtrb),
-            cost(stream_ring),
-            cost(rtrb),
-        ];
+        let mut row = vec![label];
+        row.extend(numbers.map(&cell));
+        row.extend(numbers[1..].iter().map(|&number| cost(number)));
         self.table.add_row(row);
     }
 
     // The percentiles of time, then of cycles, instructions and IPC, where they're counted.
-    fn summaries(&mut self, summaries: [Summary; 3]) {
+    fn summaries(&mut self, summaries: [Summary; COLUMNS]) {
         let block = self.block;
         let time = |micros: f64| match block {
             true => format!("{micros:.1} µs  {:.1} %", 100.0 * micros / BUDGET_US),
@@ -1760,10 +1780,10 @@ impl Comparison {
             self.row(format!("time {name}"), numbers, time, micros);
         }
         let counted = summaries.each_ref().map(|summary| summary.counted.as_ref());
-        let [Some(off), Some(stream_ring), Some(rtrb)] = counted else {
+        if counted.iter().any(Option::is_none) {
             return;
-        };
-        let counted = [off, stream_ring, rtrb];
+        }
+        let counted = counted.map(Option::unwrap);
         let mega = |n: f64| format!("{:.3} M", n / 1e6);
         let kilo = |d: f64| format!("{:+.1} k", d / 1e3);
         for (p, (name, _)) in PERCENTILES.iter().enumerate() {
@@ -1778,7 +1798,7 @@ impl Comparison {
     }
 
     // A row of counts, no costs.
-    fn counts(&mut self, label: &str, counts: [usize; 3]) {
+    fn counts(&mut self, label: &str, counts: [usize; COLUMNS]) {
         let mut row = vec![label.to_string()];
         row.extend(counts.map(|count| count.to_string()));
         self.table.add_row(row);

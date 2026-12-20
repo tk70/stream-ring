@@ -33,10 +33,23 @@ const _: () = assert!(LINE_BYTES == 128 && CACHE_LINE_BYTES == 64);
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`LINE_BYTES`] bytes, `dst` is aligned to
-/// [`LINE_BYTES`], and they don't overlap.
+/// [`LINE_BYTES`], and they don't overlap. Every byte of `src` is initialized: on some targets the
+/// bytes pass through vector values.
 #[inline(always)]
 pub unsafe fn store_line(dst: *mut u8, src: *const u8) {
     unsafe { imp::store_line(dst, src) }
+}
+
+/// [`store_line`] for a line the caller has just put together, in a local the compiler can keep in
+/// registers: the stores take their values from Rust loads it can forward, rather than from loads
+/// in the asm, which force the line through memory. The same stores as [`store_line`].
+///
+/// # Safety
+/// As [`store_line`]. Element types without padding, as the rings require, leave no byte of a
+/// line uninitialized.
+#[inline(always)]
+pub(crate) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
+    unsafe { imp::store_line_value(dst, src) }
 }
 
 /// Orders the non-temporal stores before it before the stores after it: call it between
@@ -67,7 +80,8 @@ pub unsafe fn load_bytes(dst: *mut u8, src: *const u8, len: usize) {
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`CACHE_LINE_BYTES`] bytes, `src` is aligned
-/// to [`CACHE_LINE_BYTES`], and they don't overlap.
+/// to [`CACHE_LINE_BYTES`], and they don't overlap. Every byte of `src` is initialized: on some
+/// targets the bytes pass through vector values.
 #[inline(always)]
 pub unsafe fn copy_line(dst: *mut u8, src: *const u8) {
     unsafe { imp::copy_line(dst, src) }
@@ -82,7 +96,8 @@ pub unsafe fn copy_line(dst: *mut u8, src: *const u8) {
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`CACHE_LINE_BYTES`] bytes, `src` is aligned
-/// to [`CACHE_LINE_BYTES`], and they don't overlap.
+/// to [`CACHE_LINE_BYTES`], and they don't overlap. Every byte of `src` is initialized: on some
+/// targets the bytes pass through vector values.
 #[inline(always)]
 pub unsafe fn load_line_nt(dst: *mut u8, src: *const u8) {
     unsafe { imp::load_line_nt(dst, src) }

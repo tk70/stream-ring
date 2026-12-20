@@ -12,8 +12,7 @@ const CACHE_LINE: usize = nt::CACHE_LINE_BYTES;
 const FLUSH_LAG: usize = 4;
 
 /// How the consumer reads published bytes out of the rings, and what it leaves of them in its
-/// caches. Chosen at compile time, like [`ProducerPolicy`](super::ProducerPolicy) for the other
-/// end.
+/// caches. Chosen at compile time.
 ///
 /// The hooks take runs: bytes of one ring that don't wrap, between the consumer's `tail` and the
 /// producer's `head`. A read across the ring's end is two runs. A ring is whole lines of

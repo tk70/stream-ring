@@ -32,6 +32,8 @@ pub trait Producer<T>: Send {
     fn push(&mut self, channel: usize, value: T) -> bool;
     // False when the whole slice doesn't fit.
     fn push_entire_slice(&mut self, channel: usize, slice: &[T]) -> bool;
+    // Pushes `parts` back to back, written in place as one unit. False when they don't all fit.
+    fn write<const S: usize>(&mut self, channel: usize, parts: [&[T]; S]) -> bool;
     // Makes what was pushed to every channel visible to the consumer.
     fn release(&mut self);
     fn flush(&mut self);
@@ -85,6 +87,15 @@ impl<T: Copy + Send> Producer<T> for independent::Producer<T> {
 
     fn push_entire_slice(&mut self, channel: usize, slice: &[T]) -> bool {
         independent::Producer::push_entire_slice(self, channel, slice)
+    }
+
+    fn write<const S: usize>(&mut self, channel: usize, parts: [&[T]; S]) -> bool {
+        let len = parts.iter().map(|part| part.len()).sum();
+        independent::Producer::write(self, channel, len, |w| {
+            for part in parts {
+                w.append_map(part, |&value| value);
+            }
+        })
     }
 
     fn release(&mut self) {
@@ -171,6 +182,10 @@ impl<T: Copy + Send> Producer<T> for RtrbProducers<T> {
         ring::Producer::push_entire_slice(&mut self.0[channel], slice)
     }
 
+    fn write<const S: usize>(&mut self, channel: usize, parts: [&[T]; S]) -> bool {
+        ring::Producer::write(&mut self.0[channel], parts)
+    }
+
     // Every push is visible already.
     fn release(&mut self) {}
 
@@ -179,7 +194,7 @@ impl<T: Copy + Send> Producer<T> for RtrbProducers<T> {
 
 impl<T: Copy + Send> Consumer<T> for RtrbConsumers<T> {
     fn slots(&mut self, channel: usize) -> usize {
-        ring::Consumer::slots(&self.0[channel])
+        ring::Consumer::slots(&mut self.0[channel])
     }
 
     fn pop(&mut self, channel: usize) -> Option<T> {

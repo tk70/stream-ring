@@ -6,3 +6,4 @@ mod model;
 mod prefault;
 mod stress;
 mod tests;
+mod write;

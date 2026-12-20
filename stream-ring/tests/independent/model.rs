@@ -1,4 +1,4 @@
-use stream_ring::independent::{ReadChunk, StreamRing};
+use stream_ring::independent::{Producer, ReadChunk, StreamRing};
 
 const LINE: usize = 128;
 const CHANNELS: usize = 3;
@@ -58,6 +58,7 @@ impl<const K: usize> Model<K> {
 
     fn push(&mut self, channel: usize, len: usize) -> bool {
         if len > self.free(channel) {
+            self.failed(channel, len * Self::SIZE);
             return false;
         }
         let ch = &mut self.channels[channel];
@@ -71,9 +72,33 @@ impl<const K: usize> Model<K> {
         true
     }
 
+    // A push of `wanted` bytes that didn't fit releases, and flushes the channel first if even a
+    // drained ring couldn't take it beside the staged bytes.
+    fn failed(&mut self, channel: usize, wanted: usize) {
+        let ch = &mut self.channels[channel];
+        if ch.ring - (ch.pushed - ch.written) < wanted {
+            ch.written = ch.pushed;
+        }
+        self.release_producer();
+    }
+
+    // A write reserving `reserved` elements, of which it appends `appended`: as a push of those.
+    fn write(&mut self, channel: usize, reserved: usize, appended: usize) -> bool {
+        if reserved > self.free(channel) {
+            self.failed(channel, reserved * Self::SIZE);
+            return false;
+        }
+        assert!(self.push(channel, appended));
+        true
+    }
+
     fn push_partial(&mut self, channel: usize, len: usize) -> usize {
         let count = len.min(self.free(channel));
-        assert!(self.push(channel, count));
+        if count == 0 && len != 0 {
+            self.failed(channel, Self::SIZE);
+        } else {
+            assert!(self.push(channel, count));
+        }
         count
     }
 
@@ -134,59 +159,99 @@ fn check_slices<const K: usize>(chunk: &ReadChunk<'_, [u32; K]>, expected: &[[u3
 // `as_slices` and `as_raw` take only power-of-two elements.
 fn skip_slices<const K: usize>(_: &ReadChunk<'_, [u32; K]>, _: &[[u32; K]]) {}
 
+// A `write` of `data` to `channel`, the steps that need elements a power of two in size. Returns
+// whether it fit, and how many it appended.
+type WriteStep<const K: usize> =
+    fn(&mut Producer<[u32; K]>, usize, &[[u32; K]], &mut Random) -> (bool, usize);
+
+// Reserves all of `data`, appends all of it or, now and then, its front, in random segments, each
+// by `append_map` or `append_with`.
+fn write_segments<const K: usize>(
+    producer: &mut Producer<[u32; K]>,
+    channel: usize,
+    data: &[[u32; K]],
+    random: &mut Random,
+) -> (bool, usize) {
+    let reserved = data.len();
+    let appended = if random.below(4) == 0 {
+        random.below(reserved + 1)
+    } else {
+        reserved
+    };
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    while at < appended {
+        let n = random.below(appended - at + 1);
+        cuts.push((at, n, random.below(2) == 0));
+        at += n;
+    }
+    let fit = producer.write(channel, reserved, |w| {
+        for &(at, n, map) in &cuts {
+            if map {
+                w.append_map(&data[at..at + n], |&value| value);
+            } else {
+                w.append_with(n, |i| data[at + i]);
+            }
+        }
+        assert_eq!(w.left(), reserved - appended);
+    });
+    (fit, appended)
+}
+
 #[test]
 fn model_4_bytes() {
-    model::<1>([64, 33, 200], check_slices);
+    model::<1>([64, 33, 200], check_slices, Some(write_segments::<1>));
 }
 
 #[test]
 fn model_8_bytes() {
-    model::<2>([64, 17, 100], check_slices);
+    model::<2>([64, 17, 100], check_slices, Some(write_segments::<2>));
 }
 
 #[test]
 fn model_12_bytes() {
-    model::<3>([64, 11, 100], skip_slices);
+    model::<3>([64, 11, 100], skip_slices, None);
 }
 
 #[test]
 fn model_16_bytes() {
-    model::<4>([64, 9, 33], check_slices);
+    model::<4>([64, 9, 33], check_slices, Some(write_segments::<4>));
 }
 
 #[test]
 fn model_24_bytes() {
-    model::<6>([64, 6, 70], skip_slices);
+    model::<6>([64, 6, 70], skip_slices, None);
 }
 
 #[test]
 fn model_32_bytes() {
-    model::<8>([64, 5, 20], check_slices);
+    model::<8>([64, 5, 20], check_slices, Some(write_segments::<8>));
 }
 
 #[test]
 fn model_56_bytes() {
-    model::<14>([64, 3, 30], skip_slices);
+    model::<14>([64, 3, 30], skip_slices, None);
 }
 
 #[test]
 fn model_100_bytes() {
-    model::<25>([64, 2, 3], skip_slices);
+    model::<25>([64, 2, 3], skip_slices, None);
 }
 
 #[test]
 fn model_124_bytes() {
-    model::<31>([64, 2, 5], skip_slices);
+    model::<31>([64, 2, 5], skip_slices, None);
 }
 
 #[test]
 fn model_128_bytes() {
-    model::<32>([64, 2, 3], check_slices);
+    model::<32>([64, 2, 3], check_slices, Some(write_segments::<32>));
 }
 
 fn model<const K: usize>(
     capacities: [usize; CHANNELS],
     check_chunk: impl Fn(&ReadChunk<'_, [u32; K]>, &[[u32; K]]),
+    write: Option<WriteStep<K>>,
 ) {
     let (mut producer, mut consumer) = StreamRing::<[u32; K]>::new(&capacities);
     let mut model = Model::<K> {
@@ -196,7 +261,15 @@ fn model<const K: usize>(
 
     for _ in 0..100_000 {
         let channel = random.below(CHANNELS);
-        match random.below(11) {
+        match random.below(12) {
+            // write in segments, if the elements are a power of two in size
+            11 => {
+                if let Some(write) = write {
+                    let data = model.to_push(channel, random.below(80));
+                    let (fit, appended) = write(&mut producer, channel, &data, &mut random);
+                    assert_eq!(fit, model.write(channel, data.len(), appended));
+                }
+            }
             // push one
             0 => {
                 let input = model.to_push(channel, 1);

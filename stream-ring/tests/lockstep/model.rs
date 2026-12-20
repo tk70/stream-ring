@@ -1,16 +1,19 @@
 use std::array;
 
-use stream_ring::lockstep::{Auto, ConsumerPolicy, ReadChunk, StreamRing, Visibility};
+use stream_ring::lockstep::{Auto, ConsumerPolicy, Producer, ReadChunk, StreamRing};
 
 const LINE: usize = 128;
 
-// Stream positions in bytes. A line becomes readable when it fills or on `flush`. After a
-// `flush`, the rest of that line is readable as soon as it is pushed. A failed push, a partial
-// push that fits nothing included, flushes when it wouldn't fit even once the consumer pops all
-// it can read. (It also publishes the lines written, which `Visibility`, modelled here, has.)
+// Stream positions in bytes. `written` is what the rings hold: a line when it fills, and all of
+// it on `flush`; after a `flush`, the rest of that line as soon as it is pushed. Every push and
+// write ends on a boundary, and `release` publishes up to the last boundary at or below `written`.
+// A failed push, a partial push that fits nothing included, releases, and flushes instead when it
+// wouldn't fit even once the consumer pops all a release could give it.
 #[derive(Default)]
 struct Model<const K: usize, const CAPACITY: usize> {
     pushed: usize,
+    written: usize,
+    boundaries: Vec<usize>, // ends of pushes and writes, oldest first, from the published one on
     published: usize,
     popped: usize,
 }
@@ -31,9 +34,16 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
         (self.published - self.popped) / Self::SIZE
     }
 
-    // `free` once the consumer pops all it can read.
+    // The last boundary at or below `written`.
+    fn publishable(&self) -> usize {
+        let at = self.boundaries.partition_point(|&b| b <= self.written);
+        at.checked_sub(1)
+            .map_or(self.published, |at| self.boundaries[at])
+    }
+
+    // `free` once the consumer pops all a release could give it.
     fn free_once_drained(&self) -> usize {
-        self.free() + self.readable()
+        (Self::RING - (self.pushed - self.publishable())) / Self::SIZE
     }
 
     fn to_push(&self, len: usize) -> [Vec<[u32; K]>; 2] {
@@ -45,19 +55,28 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
     }
 
     fn push(&mut self, len: usize) -> bool {
-        if len > self.free() {
-            if len > self.free_once_drained() {
+        self.write(len, len)
+    }
+
+    // A write that reserves `reserved` and appends `appended`: it fails, as a push of `reserved`
+    // does, or goes on as a push of `appended`.
+    fn write(&mut self, reserved: usize, appended: usize) -> bool {
+        if reserved > self.free() {
+            if reserved > self.free_once_drained() {
                 self.flush();
+            } else {
+                self.release();
             }
             return false;
         }
-        self.pushed += len * Self::SIZE;
-        if !self.published.is_multiple_of(LINE) {
-            self.published = self.pushed.min(self.published.next_multiple_of(LINE));
+        self.pushed += appended * Self::SIZE;
+        if !self.written.is_multiple_of(LINE) {
+            self.written = self.pushed.min(self.written.next_multiple_of(LINE));
         }
-        if self.published.is_multiple_of(LINE) {
-            self.published = self.published.max(self.pushed / LINE * LINE);
+        if self.written.is_multiple_of(LINE) {
+            self.written = self.written.max(self.pushed / LINE * LINE);
         }
+        self.boundaries.push(self.pushed);
         true
     }
 
@@ -66,8 +85,14 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
         if self.push(count) { count } else { 0 }
     }
 
+    fn release(&mut self) {
+        self.published = self.publishable();
+        self.boundaries.retain(|&b| b >= self.published);
+    }
+
     fn flush(&mut self) {
-        self.published = self.pushed;
+        self.written = self.pushed;
+        self.release();
     }
 
     fn pop(&mut self, len: usize) {
@@ -76,7 +101,7 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
 }
 
 // xorshift64
-struct Random(u64);
+pub(crate) struct Random(u64);
 
 impl Random {
     fn below(&mut self, bound: usize) -> usize {
@@ -121,17 +146,17 @@ pub(crate) fn skip_slices<const K: usize, C: ConsumerPolicy>(
 
 #[test]
 fn model_4_bytes() {
-    model::<1, 64>(check_slices);
+    model_with::<1, 64, Auto>(100_000, check_slices, Some(write_segments::<1>));
 }
 
 #[test]
 fn model_8_bytes() {
-    model::<2, 64>(check_slices);
+    model_with::<2, 64, Auto>(100_000, check_slices, Some(write_segments::<2>));
 }
 
 #[test]
 fn model_16_bytes() {
-    model::<4, 64>(check_slices);
+    model_with::<4, 64, Auto>(100_000, check_slices, Some(write_segments::<4>));
 }
 
 #[test]
@@ -146,7 +171,7 @@ fn model_24_bytes() {
 
 #[test]
 fn model_32_bytes() {
-    model::<8, 64>(check_slices);
+    model_with::<8, 64, Auto>(100_000, check_slices, Some(write_segments::<8>));
 }
 
 #[test]
@@ -156,7 +181,7 @@ fn model_56_bytes() {
 
 #[test]
 fn model_64_bytes() {
-    model::<16, 64>(check_slices);
+    model_with::<16, 64, Auto>(100_000, check_slices, Some(write_segments::<16>));
 }
 
 #[test]
@@ -166,12 +191,12 @@ fn model_124_bytes() {
 
 #[test]
 fn model_128_bytes() {
-    model::<32, 64>(check_slices);
+    model_with::<32, 64, Auto>(100_000, check_slices, Some(write_segments::<32>));
 }
 
 #[test]
 fn model_4_bytes_one_line_ring() {
-    model::<1, 1>(check_slices);
+    model_with::<1, 1, Auto>(100_000, check_slices, Some(write_segments::<1>));
 }
 
 #[test]
@@ -191,26 +216,77 @@ fn model_124_bytes_two_line_ring() {
 
 #[test]
 fn model_128_bytes_one_line_ring() {
-    model::<32, 1>(check_slices);
+    model_with::<32, 1, Auto>(100_000, check_slices, Some(write_segments::<32>));
 }
 
 fn model<const K: usize, const CAPACITY: usize>(
     check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2>, &[Vec<[u32; K]>; 2]),
 ) {
-    model_with::<K, CAPACITY, Auto>(100_000, check_chunk);
+    model_with::<K, CAPACITY, Auto>(100_000, check_chunk, None);
+}
+
+// `Producer::write`, for power-of-two elements: writes `data` in random segments, appended either
+// way, sometimes fewer than reserved. Returns whether it fit, and how many it appended.
+pub(crate) type WriteStep<const K: usize> =
+    fn(&mut Producer<[u32; K], 2>, &[Vec<[u32; K]>; 2], &mut Random) -> (bool, usize);
+
+pub(crate) fn write_segments<const K: usize>(
+    producer: &mut Producer<[u32; K], 2>,
+    data: &[Vec<[u32; K]>; 2],
+    random: &mut Random,
+) -> (bool, usize) {
+    let reserved = data[0].len();
+    let appended = if random.below(4) == 0 {
+        random.below(reserved + 1)
+    } else {
+        reserved
+    };
+    let pairs: Vec<[[u32; K]; 2]> = (0..appended).map(|i| [data[0][i], data[1][i]]).collect();
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    while at < appended {
+        let n = random.below(appended - at + 1);
+        cuts.push((at, n, random.below(2) == 0));
+        at += n;
+    }
+    let fit = producer.write(reserved, |w| {
+        for &(at, n, map) in &cuts {
+            if map {
+                w.append_map(&pairs[at..at + n], |&pair| pair);
+            } else {
+                w.append_with(n, |i| pairs[at + i]);
+            }
+        }
+        assert_eq!(w.left(), reserved - appended);
+    });
+    (fit, appended)
 }
 
 // `steps` random calls on a ring whose consumer reads with `C`, each checked against the model.
 pub(crate) fn model_with<const K: usize, const CAPACITY: usize, C: ConsumerPolicy>(
     steps: usize,
     check_chunk: impl Fn(&ReadChunk<'_, [u32; K], 2, C>, &[Vec<[u32; K]>; 2]),
+    write: Option<WriteStep<K>>,
 ) {
-    let (mut producer, mut consumer) = StreamRing::<[u32; K], 2, Visibility, C>::new(CAPACITY);
+    let (mut producer, mut consumer) = StreamRing::<[u32; K], 2, C>::new(CAPACITY);
     let mut model = Model::<K, CAPACITY>::default();
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
 
     for _ in 0..steps {
-        match random.below(7) {
+        match random.below(9) {
+            // release
+            8 => {
+                producer.release();
+                model.release();
+            }
+            // write in segments, if the elements are a power of two in size
+            7 => {
+                if let Some(write) = write {
+                    let data = model.to_push(random.below(80));
+                    let (fit, appended) = write(&mut producer, &data, &mut random);
+                    assert_eq!(fit, model.write(data[0].len(), appended));
+                }
+            }
             // push one
             0 => {
                 let [a, b] = model.to_push(1);

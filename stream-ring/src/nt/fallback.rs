@@ -38,3 +38,9 @@ pub(super) unsafe fn flush_line(_: *const u8) {}
 pub(super) fn can_flush() -> bool {
     false
 }
+
+// The intrinsics take values, so the compiler can already forward a local line to them.
+#[inline(always)]
+pub(super) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
+    unsafe { store_line(dst, src) }
+}

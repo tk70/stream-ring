@@ -3,27 +3,27 @@ use std::{hint, thread};
 
 use stream_ring::lockstep::{
     Auto, Consumer, ConsumerPolicy, FlushAfter, FlushLagged, Memcpy, NtLoad, PrefetchNt, ReadChunk,
-    StreamRing, Visibility,
+    StreamRing,
 };
 use stream_ring::nt;
 
-use crate::model::{check_slices, model_with, skip_slices};
+use crate::model::{check_slices, model_with, skip_slices, write_segments};
 
 // Code that names no consumer policy gets `Auto`, which reads as the consumer always has.
 #[test]
 fn default_consumer_policy_is_auto() {
     type Implicit = (
-        StreamRing<f32, 1, Visibility>,
+        StreamRing<f32, 1>,
         Consumer<f32, 1>,
         ReadChunk<'static, f32, 1>,
     );
     type Explicit = (
-        StreamRing<f32, 1, Visibility, Auto>,
+        StreamRing<f32, 1, Auto>,
         Consumer<f32, 1, Auto>,
         ReadChunk<'static, f32, 1, Auto>,
     );
     assert_eq!(TypeId::of::<Implicit>(), TypeId::of::<Explicit>());
-    let (_, _): (_, Consumer<f32, 1, Auto>) = StreamRing::<f32, 1, Visibility>::new(8);
+    let (_, _): (_, Consumer<f32, 1, Auto>) = StreamRing::<f32, 1>::new(8);
 }
 
 // Each policy reads the same stream back through every read path.
@@ -104,18 +104,18 @@ fn copies_exactly<C: ConsumerPolicy>() {
 // many lines, longer than `FlushLagged` trails by.
 fn models<C: ConsumerPolicy>() {
     const STEPS: usize = 20_000;
-    model_with::<1, 64, C>(STEPS, check_slices);
-    model_with::<3, 64, C>(STEPS, skip_slices);
-    model_with::<14, 64, C>(STEPS, skip_slices);
-    model_with::<16, 64, C>(STEPS, check_slices);
-    model_with::<31, 2, C>(STEPS, skip_slices);
-    model_with::<32, 1, C>(STEPS, check_slices);
+    model_with::<1, 64, C>(STEPS, check_slices, Some(write_segments::<1>));
+    model_with::<3, 64, C>(STEPS, skip_slices, None);
+    model_with::<14, 64, C>(STEPS, skip_slices, None);
+    model_with::<16, 64, C>(STEPS, check_slices, Some(write_segments::<16>));
+    model_with::<31, 2, C>(STEPS, skip_slices, None);
+    model_with::<32, 1, C>(STEPS, check_slices, Some(write_segments::<32>));
 }
 
 // Rounds of a push of 1 to 63 elements into a ring of 64, read back through one path each, in
 // turn: every read starts where the last ended, inside a line, and many cross the ring's end.
 fn across_the_end<C: ConsumerPolicy>() {
-    let (mut producer, mut consumer) = StreamRing::<u32, 2, Visibility, C>::new(64);
+    let (mut producer, mut consumer) = StreamRing::<u32, 2, C>::new(64);
     assert_eq!(consumer.capacity(), 64);
     let mut next = 0;
     for round in 0..300 {
@@ -167,7 +167,7 @@ fn across_the_end<C: ConsumerPolicy>() {
 // right at `head`, which the producer keeps moving.
 fn threads<C: ConsumerPolicy>() {
     const COUNT: usize = 200_000;
-    let (mut producer, mut consumer) = StreamRing::<u32, 2, Visibility, C>::new(64);
+    let (mut producer, mut consumer) = StreamRing::<u32, 2, C>::new(64);
 
     let writer = thread::spawn(move || {
         let data: Vec<u32> = (0..COUNT as u32).collect();
@@ -199,7 +199,8 @@ fn threads<C: ConsumerPolicy>() {
                 n
             }
             1 => {
-                let chunk = consumer.read_chunk(consumer.slots()).unwrap();
+                let slots = consumer.slots();
+                let chunk = consumer.read_chunk(slots).unwrap();
                 let (x, y) = (chunk.as_slices(0), chunk.as_slices(1));
                 check(received, &[x.0, x.1].concat(), &[y.0, y.1].concat());
                 // Leaves a third for the next read.

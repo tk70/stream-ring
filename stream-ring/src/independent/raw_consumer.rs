@@ -5,7 +5,6 @@ use std::sync::Arc;
 use super::shared::{CursorPtr, Shared};
 use crate::abandoned;
 use crate::dirty::Dirty;
-use crate::line::LINE_BYTES;
 use crate::ring::RingPtr;
 
 pub(crate) struct Consumer {
@@ -14,9 +13,8 @@ pub(crate) struct Consumer {
     shared: Arc<Shared>, // keeps the rings and cursors alive
 }
 
-// One channel's consumer side, in a line of its own, so the producer never reads a line the
-// consumer writes as it pops.
-#[repr(C, align(128))]
+// One channel's consumer side: plain fields only the consumer touches, packed. The cursors both
+// ends touch are in `Shared`, each on a line of its own.
 struct Channel {
     head: u64, // the producer's head as last loaded, with Acquire: the bytes before it are readable
     tail: u64, // end of the bytes read; the producer can't reuse them until `release`
@@ -24,8 +22,6 @@ struct Channel {
     head_cursor: CursorPtr,
     tail_cursor: CursorPtr,
 }
-
-const _: () = assert!(size_of::<Channel>() == LINE_BYTES as usize);
 
 /// What a channel holds to read.
 pub(crate) struct View {
@@ -79,12 +75,18 @@ impl Consumer {
     }
 
     /// Marks `len` more bytes of `channel` read. The producer sees them free after `release`.
+    /// None read stores nothing: the producer's next load of the tail would miss on its line for
+    /// no room.
     #[inline]
     pub(crate) fn advance(&mut self, channel: usize, len: u64) {
         let ch = &mut self.channels[channel];
         debug_assert!(len <= ch.head - ch.tail);
+        if len == 0 {
+            return;
+        }
         ch.tail += len;
-        self.dirty.set(channel);
+        // SAFETY: `channel` indexed `channels` above.
+        unsafe { self.dirty.set(channel) };
     }
 
     /// Gives the producer back what the channels read.

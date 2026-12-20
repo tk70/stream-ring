@@ -69,6 +69,69 @@ fn thread_channels_released() {
     writer.join().unwrap();
 }
 
+// `thread_channels_released` with every channel's elements written in three segments, a write of
+// 1 to 20, 30 or 31 elements by channel, the length changing every write.
+#[test]
+fn thread_writes_released() {
+    const ROUNDS: u32 = 100_000;
+    let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64, 200, 40]);
+    // Of the write after `sent` elements of `channel`. At most 31, so a write never waits on the
+    // staged rest of a line: channel 2's ring takes 64.
+    let len = |channel: usize, sent: u32| {
+        1 + (sent.wrapping_mul(2_654_435_761) >> 27) as usize % (20 + 10 * channel).min(31)
+    };
+
+    let writer = thread::spawn(move || {
+        let mut sent = [0; 3];
+        for _ in 0..ROUNDS {
+            for (channel, sent) in sent.iter_mut().enumerate() {
+                let n = len(channel, *sent);
+                let start = *sent;
+                // Cut at a third and two thirds, segments of `append_with` and `append_map`.
+                let tail: Vec<u32> = (start + (2 * n / 3) as u32..start + n as u32)
+                    .map(|i| nth(channel, i))
+                    .collect();
+                while !producer.write(channel, n, |w| {
+                    w.append_with(n / 3, |i| nth(channel, start + i as u32));
+                    w.append_with(2 * n / 3 - n / 3, |i| {
+                        nth(channel, start + (n / 3 + i) as u32)
+                    });
+                    w.append_map(&tail, |&value| value);
+                    assert_eq!(w.left(), 0);
+                }) {
+                    producer.release();
+                    hint::spin_loop();
+                }
+                *sent += n as u32;
+            }
+            producer.release();
+        }
+        sent
+    });
+
+    // What the writer sends, from the same lengths.
+    let mut total = [0u32; 3];
+    for _ in 0..ROUNDS {
+        for (channel, total) in total.iter_mut().enumerate() {
+            *total += len(channel, *total) as u32;
+        }
+    }
+
+    let mut received = [0; 3];
+    let mut output = [0; 7];
+    while received != total {
+        for (channel, received) in received.iter_mut().enumerate() {
+            let n = consumer.pop_partial_slice(channel, &mut output);
+            for (i, value) in output[..n].iter().enumerate() {
+                assert_eq!(*value, nth(channel, *received + i as u32));
+            }
+            *received += n as u32;
+        }
+        consumer.release();
+    }
+    assert_eq!(writer.join().unwrap(), total);
+}
+
 // 12 bytes, so elements straddle lines and the ring end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct OddSizedType(u32, u32, u32);

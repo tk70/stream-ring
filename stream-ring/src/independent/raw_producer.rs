@@ -9,7 +9,7 @@ use crate::dirty::Dirty;
 use crate::line::{LINE_BYTES, Line};
 use crate::nt;
 use crate::ring::RingPtr;
-use crate::writer::Writer;
+use crate::writer::{Mark, Writer};
 
 pub(crate) struct Producer {
     channels: Box<[Channel]>,
@@ -20,7 +20,7 @@ pub(crate) struct Producer {
 // One channel's producer side: first the line every push touches, then the staging line. Lines of
 // its own, so the consumer's writes never land on them.
 #[repr(C, align(128))]
-struct Channel {
+pub(crate) struct Channel {
     writer: Writer,
     tail: u64, // the consumer's tail as last loaded; the room it leaves can only have grown since
     ring: RingPtr,
@@ -45,6 +45,23 @@ impl Channel {
         // SAFETY: the producer keeps `Shared` alive.
         self.tail = unsafe { self.tail_cursor.get() }.load(Ordering::Acquire);
         self.writer.room(capacity, self.tail)
+    }
+
+    /// Appends `n` elements, element `i` from `f(i)`.
+    ///
+    /// # SAFETY
+    /// Inside [`Producer::write`]'s `fill`, with `T` of its, and `n` at most what it has left.
+    #[inline(always)]
+    pub(crate) unsafe fn append<T: Copy>(&mut self, n: usize, mut f: impl FnMut(usize) -> T) {
+        // SAFETY: the caller's. The producer keeps the ring alive.
+        unsafe {
+            self.writer.append(
+                array::from_mut(&mut self.staging),
+                array::from_ref(&self.ring),
+                n,
+                |i| [f(i)],
+            )
+        }
     }
 }
 
@@ -81,6 +98,8 @@ impl Producer {
         let ch = &mut self.channels[channel];
         let byte_len = (len * size_of::<T>()) as u64;
         if ch.room_for(byte_len) < byte_len {
+            cold_path();
+            self.failed(channel, byte_len);
             return false;
         }
         // SAFETY: the caller's `len`, and the room checked above. `shared` keeps the ring alive.
@@ -90,11 +109,55 @@ impl Producer {
                 array::from_ref(&ch.ring),
                 [input],
                 len,
-                |_| {},
             )
         };
         if moved {
-            self.dirty.set(channel);
+            // SAFETY: `channel` indexed `channels` above.
+            unsafe { self.dirty.set(channel) };
+        }
+        true
+    }
+
+    /// Reserves room for `len` elements of `T` in `channel`, then hands the channel to `fill`,
+    /// which appends at most that many. False, calling nothing, when they don't fit. If `fill`
+    /// panics, the write is undone: the channel's stream ends where it started.
+    ///
+    /// # SAFETY
+    /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`, and `fill` appends `T`s, at most
+    /// `len`.
+    #[inline]
+    pub(crate) unsafe fn write<T>(
+        &mut self,
+        channel: usize,
+        len: usize,
+        fill: impl FnOnce(&mut Channel),
+    ) -> bool {
+        // Saturating: a `len` this large fails, rather than wrapping to a size that fits.
+        let byte_len = (len as u64).saturating_mul(size_of::<T>() as u64);
+        // The channel and the dirty set apart, so the guard holds both without indexing again.
+        let Self {
+            channels, dirty, ..
+        } = &mut *self;
+        let ch = &mut channels[channel];
+        if ch.room_for(byte_len) < byte_len {
+            cold_path();
+            self.failed(channel, byte_len);
+            return false;
+        }
+        let written = ch.writer.written();
+        let undo = Undo {
+            mark: ch.writer.mark(),
+            written,
+            index: channel,
+            channel: &mut *ch,
+            dirty: &mut *dirty,
+        };
+        fill(undo.channel);
+        // Done: nothing to undo. It holds only borrows, so forgetting it leaks nothing.
+        core::mem::forget(undo);
+        if ch.writer.written() != written {
+            // SAFETY: `channel` indexed `channels` above.
+            unsafe { dirty.set(channel) };
         }
         true
     }
@@ -107,6 +170,8 @@ impl Producer {
     pub(crate) unsafe fn push_single<T: Copy>(&mut self, channel: usize, value: T) -> bool {
         let ch = &mut self.channels[channel];
         if ch.room_for(size_of::<T>() as u64) < size_of::<T>() as u64 {
+            cold_path();
+            self.failed(channel, size_of::<T>() as u64);
             return false;
         }
         // SAFETY: the caller's size, and the room checked above. `shared` keeps the ring alive.
@@ -115,25 +180,46 @@ impl Producer {
                 array::from_mut(&mut ch.staging),
                 array::from_ref(&ch.ring),
                 [value],
-                |_| {},
             )
         };
         if moved {
-            self.dirty.set(channel);
+            // SAFETY: `channel` indexed `channels` above.
+            unsafe { self.dirty.set(channel) };
         }
         true
     }
 
-    /// Makes what the channels wrote visible to the consumer, behind a single fence. Staged
-    /// bytes stay with the producer.
-    pub(crate) fn release(&mut self) {
-        if self.dirty.is_empty() {
-            return;
+    /// After a push of `wanted` bytes to `channel` didn't fit: releases, and flushes the channel's
+    /// staged bytes first if the push couldn't fit even once the consumer drains the channel. A
+    /// push that fits only without them would otherwise fail until the user flushes.
+    #[inline(never)]
+    pub(crate) fn failed(&mut self, channel: usize, wanted: u64) {
+        let ch = &mut self.channels[channel];
+        if ch.writer.room(ch.ring.capacity(), ch.writer.written()) < wanted {
+            // SAFETY: `shared` keeps the ring alive.
+            let staged = unsafe {
+                ch.writer
+                    .flush_staged(array::from_ref(&ch.staging), array::from_ref(&ch.ring))
+            };
+            if staged {
+                // SAFETY: `channel` indexed `channels` above.
+                unsafe { self.dirty.set(channel) };
+            }
         }
-        // Orders the non-temporal stores before it, the Release stores the plain ones.
-        nt::fence();
+        self.release();
+    }
+
+    /// Makes what the channels wrote visible to the consumer, behind a single fence, and only if
+    /// one did. Staged bytes stay with the producer.
+    pub(crate) fn release(&mut self) {
         let channels = &self.channels;
+        let mut fenced = false;
         self.dirty.drain(|channel| {
+            if !fenced {
+                // Orders the non-temporal stores before it, the Release stores the plain ones.
+                nt::fence();
+                fenced = true;
+            }
             let ch = &channels[channel];
             // SAFETY: the producer keeps `Shared` alive.
             unsafe { ch.head_cursor.get() }.store(ch.writer.written(), Ordering::Release);
@@ -149,7 +235,8 @@ impl Producer {
                     .flush_staged(array::from_ref(&ch.staging), array::from_ref(&ch.ring))
             };
             if staged {
-                self.dirty.set(channel);
+                // SAFETY: one of the channels.
+                unsafe { self.dirty.set(channel) };
             }
         }
         self.release();
@@ -173,6 +260,28 @@ impl Producer {
 
     pub(crate) fn is_abandoned(&self) -> bool {
         abandoned::by_consumer(&self.shared)
+    }
+}
+
+// Undoes a write to `channel`, channel `index` of `dirty`'s set, whose `fill` panicked, unless
+// forgotten.
+struct Undo<'a> {
+    channel: &'a mut Channel,
+    dirty: &'a mut Dirty,
+    index: usize,
+    mark: Mark,
+    written: u64, // at `mark`
+}
+
+impl Drop for Undo<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        self.channel.writer.roll_back(self.mark);
+        // The rollback can leave bytes in the ring that weren't: `release` publishes them.
+        if self.channel.writer.written() != self.written {
+            // SAFETY: `index` is the channel's, which the write indexed.
+            unsafe { self.dirty.set(self.index) };
+        }
     }
 }
 

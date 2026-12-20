@@ -1,8 +1,8 @@
-use stream_ring::lockstep::{StreamRing, Visibility};
+use stream_ring::lockstep::StreamRing;
 
 #[test]
 fn push_pop() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(8);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(8);
     assert!(producer.push([1.0]));
     assert!(producer.push([2.0]));
 
@@ -16,7 +16,7 @@ fn push_pop() {
 
 #[test]
 fn push_partial_slice() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(8);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(8);
     assert_eq!(producer.push_partial_slice(&[&[1.0, 2.0, 3.0, 4.0]]), 4);
 
     assert_eq!(consumer.pop(), None);
@@ -30,7 +30,7 @@ fn push_partial_slice() {
 
 #[test]
 fn push_entire_slice() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(8);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(8);
     assert!(producer.push_entire_slice(&[&[1.0, 2.0, 3.0, 4.0]]));
 
     assert_eq!(consumer.pop(), None);
@@ -49,46 +49,34 @@ fn push_entire_slice() {
 #[test]
 fn capacity() {
     for (requested, capacity) in [(0, 32), (1, 32), (32, 32), (33, 64), (1000, 1024)] {
-        let (producer, consumer) = StreamRing::<f32, 1, Visibility>::new(requested);
+        let (producer, consumer) = StreamRing::<f32, 1>::new(requested);
         assert_eq!(producer.capacity(), capacity);
         assert_eq!(consumer.capacity(), capacity);
     }
-    assert_eq!(StreamRing::<u8, 1, Visibility>::new(1).0.capacity(), 128);
-    assert_eq!(
-        StreamRing::<[u64; 16], 1, Visibility>::new(1).0.capacity(),
-        1
-    );
+    assert_eq!(StreamRing::<u8, 1>::new(1).0.capacity(), 128);
+    assert_eq!(StreamRing::<[u64; 16], 1>::new(1).0.capacity(), 1);
 
     // Odd sizes: the ring rounds bytes up, and holds the whole elements that fit.
-    assert_eq!(
-        StreamRing::<[u8; 3], 1, Visibility>::new(43).0.capacity(),
-        85
-    );
-    assert_eq!(
-        StreamRing::<[u8; 100], 1, Visibility>::new(1).0.capacity(),
-        1
-    );
-    assert_eq!(
-        StreamRing::<[u8; 100], 1, Visibility>::new(2).0.capacity(),
-        2
-    );
+    assert_eq!(StreamRing::<[u8; 3], 1>::new(43).0.capacity(), 85);
+    assert_eq!(StreamRing::<[u8; 100], 1>::new(1).0.capacity(), 1);
+    assert_eq!(StreamRing::<[u8; 100], 1>::new(2).0.capacity(), 2);
 }
 
 #[test]
 #[should_panic(expected = "capacity overflow")]
 fn capacity_overflows_bytes() {
-    StreamRing::<u64, 1, Visibility>::new(usize::MAX);
+    StreamRing::<u64, 1>::new(usize::MAX);
 }
 
 #[test]
 #[should_panic(expected = "capacity overflow")]
 fn capacity_overflows_power_of_two() {
-    StreamRing::<u8, 1, Visibility>::new(usize::MAX);
+    StreamRing::<u8, 1>::new(usize::MAX);
 }
 
 #[test]
 fn slots() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert_eq!((producer.slots(), consumer.slots()), (32, 0));
 
     assert!(producer.push_entire_slice(&[&[0.0; 5]]));
@@ -103,12 +91,14 @@ fn slots() {
 
 #[test]
 fn is_full_and_is_empty() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert!(!producer.is_full());
     assert!(consumer.is_empty());
 
     assert!(producer.push_entire_slice(&[&[1.0; 32]]));
     assert!(producer.is_full());
+    assert!(consumer.is_empty());
+    producer.release();
     assert!(!consumer.is_empty());
     assert!(!producer.push([2.0]));
 
@@ -119,7 +109,7 @@ fn is_full_and_is_empty() {
 
 #[test]
 fn push_entire_slice_too_large() {
-    let (mut producer, consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert!(producer.push_entire_slice(&[&[1.0; 30]]));
     assert!(!producer.push_entire_slice(&[&[2.0; 3]]));
     assert_eq!(producer.slots(), 2);
@@ -130,7 +120,7 @@ fn push_entire_slice_too_large() {
 
 #[test]
 fn push_partial_slice_fills_ring() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     let input: Vec<f32> = (0..40).map(|i| i as f32).collect();
     assert_eq!(producer.push_partial_slice(&[&input]), 32);
     assert_eq!(producer.push_partial_slice(&[&input]), 0);
@@ -142,7 +132,7 @@ fn push_partial_slice_fills_ring() {
 
 #[test]
 fn peek() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert_eq!(consumer.peek(), None);
 
     assert!(producer.push([1.0]));
@@ -156,7 +146,7 @@ fn peek() {
 
 #[test]
 fn read_chunk() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert!(producer.push_entire_slice(&[&[1.0, 2.0, 3.0, 4.0]]));
     producer.flush();
 
@@ -180,7 +170,7 @@ fn read_chunk() {
 
 #[test]
 fn read_chunk_across_the_wrap() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert!(producer.push_entire_slice(&[&[0.0; 30]]));
     producer.flush();
     consumer.read_chunk(30).unwrap().commit_all();
@@ -204,7 +194,7 @@ fn read_chunk_across_the_wrap() {
 #[test]
 #[should_panic(expected = "cannot commit more than the chunk holds")]
 fn commit_past_chunk() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 1>::new(32);
     assert!(producer.push([1.0]));
     producer.flush();
     consumer.read_chunk(1).unwrap().commit(2);
@@ -212,7 +202,7 @@ fn commit_past_chunk() {
 
 #[test]
 fn channels() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 3, Visibility>::new(32);
+    let (mut producer, mut consumer) = StreamRing::<f32, 3>::new(32);
     assert!(producer.push([1.0, 2.0, 3.0]));
     assert!(producer.push_entire_slice(&[&[4.0, 5.0], &[6.0, 7.0], &[8.0, 9.0]]));
     producer.flush();
@@ -231,26 +221,26 @@ fn channels() {
 #[test]
 #[should_panic(expected = "channels must have equal lengths")]
 fn push_unequal_channels() {
-    let (mut producer, _consumer) = StreamRing::<f32, 2, Visibility>::new(32);
+    let (mut producer, _consumer) = StreamRing::<f32, 2>::new(32);
     producer.push_entire_slice(&[&[1.0, 2.0], &[3.0]]);
 }
 
 #[test]
 #[should_panic(expected = "channels must have equal lengths")]
 fn pop_unequal_channels() {
-    let (_producer, mut consumer) = StreamRing::<f32, 2, Visibility>::new(32);
+    let (_producer, mut consumer) = StreamRing::<f32, 2>::new(32);
     consumer.pop_partial_slice(&mut [&mut [0.0; 2], &mut [0.0; 1]]);
 }
 
 #[test]
 fn is_abandoned() {
-    let (producer, consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (producer, consumer) = StreamRing::<f32, 1>::new(32);
     assert!(!producer.is_abandoned());
     assert!(!consumer.is_abandoned());
     drop(producer);
     assert!(consumer.is_abandoned());
 
-    let (producer, consumer) = StreamRing::<f32, 1, Visibility>::new(32);
+    let (producer, consumer) = StreamRing::<f32, 1>::new(32);
     drop(consumer);
     assert!(producer.is_abandoned());
 }
@@ -260,7 +250,7 @@ struct Pair(u32, u32);
 
 #[test]
 fn struct_elements() {
-    let (mut producer, mut consumer) = StreamRing::<Pair, 2, Visibility>::new(16);
+    let (mut producer, mut consumer) = StreamRing::<Pair, 2>::new(16);
     assert_eq!(producer.capacity(), 16);
     assert!(producer.push([Pair(1, 2), Pair(3, 4)]));
     producer.flush();

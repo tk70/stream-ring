@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::slice;
 
-use stream_ring::lockstep::{Consumer, Performance, ProducerPolicy, StreamRing, Visibility};
+use stream_ring::lockstep::{Consumer, StreamRing};
 
 // The whole ring of `channel`, slot 0 first, as `RawChannel` points at it.
 fn whole_ring<T: Copy, const N: usize>(consumer: &mut Consumer<T, N>, channel: usize) -> Vec<T> {
@@ -33,8 +33,9 @@ fn every_slot_holds_fill() {
     holds_fill::<[u64; 16], 1>(3, [9; 16]); // a line each
 }
 
-fn starts_empty<P: ProducerPolicy>() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 2, P>::new_prefaulted(100, 7.0);
+#[test]
+fn starts_empty() {
+    let (mut producer, mut consumer) = StreamRing::<f32, 2>::new_prefaulted(100, 7.0);
     let capacity = producer.capacity();
     assert_eq!(capacity, 128);
     assert!(consumer.is_empty());
@@ -49,21 +50,11 @@ fn starts_empty<P: ProducerPolicy>() {
     assert_eq!(chunk.as_slices(1), (input.as_slice(), &[][..]));
 }
 
-#[test]
-fn starts_empty_visibility() {
-    starts_empty::<Visibility>();
-}
-
-#[test]
-fn starts_empty_performance() {
-    starts_empty::<Performance>();
-}
-
 // What a GUI reading history behind `tail` sees: the pushed samples where they went, the fill
 // elsewhere, popped samples included.
 #[test]
 fn pushes_overwrite_fill_in_place() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 2, Visibility>::new_prefaulted(32, 0.0);
+    let (mut producer, mut consumer) = StreamRing::<f32, 2>::new_prefaulted(32, 0.0);
     assert!(
         producer.push_entire_slice(&[&[1.0, 2.0, 3.0, 4.0, 5.0], &[-1.0, -2.0, -3.0, -4.0, -5.0]])
     );

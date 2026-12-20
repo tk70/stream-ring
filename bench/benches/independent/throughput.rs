@@ -76,6 +76,22 @@ fn suite<R: Ring>(
     bench.run::<R, _>("push_slice 8192 B / pop_slice 8192 B", words, push_slices::<_, 2048>, pop_slices::<_, 2048>);
     bench.relative_end();
 
+    // The writers, each block of a channel one unit: a part, or three of uneven lengths, as a
+    // frame put together from several arrays.
+    bench.relative_start();
+    bench.run::<R, _>("write 64 B / read_chunk", words, write_parts::<_, 16, 1>, read_chunks);
+    bench.run::<R, _>("write 128 B / read_chunk", words, write_parts::<_, 32, 1>, read_chunks);
+    bench.run::<R, _>("write 512 B / read_chunk", words, write_parts::<_, 128, 1>, read_chunks);
+    bench.run::<R, _>("write 2048 B / read_chunk", words, write_parts::<_, 512, 1>, read_chunks);
+    bench.run::<R, _>("write 8192 B / read_chunk", words, write_parts::<_, 2048, 1>, read_chunks);
+    bench.relative_end();
+
+    bench.relative_start();
+    bench.run::<R, _>("write 3 parts 512 B / read_chunk", words, write_parts::<_, 128, 3>, read_chunks);
+    bench.run::<R, _>("write 3 parts 2048 B / read_chunk", words, write_parts::<_, 512, 3>, read_chunks);
+    bench.run::<R, _>("write 3 parts 10240 B / read_chunk", words, write_parts::<_, 2560, 3>, read_chunks);
+    bench.relative_end();
+
     bench.run::<R, _>("push 4 B / pop_slice", words, push_each, pop_slices::<_, 256>);
     bench.run::<R, _>("push 24 B / pop_slice", words_6, push_each, pop_slices::<_, 256>);
     bench.run::<R, _>("push 56 B / pop_slice", words_14, push_each, pop_slices::<_, 256>);
@@ -177,6 +193,33 @@ fn push_slices<T: Element, const LEN: usize>(mut producer: impl Producer<T>, str
         for (channel, slices) in slices.iter_mut().enumerate() {
             let slice = slices.next().unwrap();
             while !producer.push_entire_slice(channel, slice) {
+                hint::spin_loop();
+            }
+        }
+        producer.release();
+    }
+    producer.flush();
+}
+
+// A round writes the next block of every channel, cut into `PARTS` parts, then releases.
+fn write_parts<T: Element, const LEN: usize, const PARTS: usize>(
+    mut producer: impl Producer<T>,
+    streams: Streams<T>,
+) {
+    let mut blocks = streams.map(|stream| stream.words.chunks(LEN));
+    for _ in 0..streams[0].len().div_ceil(LEN) {
+        for (channel, blocks) in blocks.iter_mut().enumerate() {
+            let block = blocks.next().unwrap();
+            // Cuts at a third and a bit, so the parts end inside lines.
+            let cut = |part: usize| {
+                if part == PARTS {
+                    block.len()
+                } else {
+                    (block.len() * part / PARTS + part).min(block.len())
+                }
+            };
+            let parts: [&[T]; PARTS] = array::from_fn(|part| &block[cut(part)..cut(part + 1)]);
+            while !producer.write(channel, parts) {
                 hint::spin_loop();
             }
         }

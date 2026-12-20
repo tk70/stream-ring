@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 
 use crate::line::{CachePadded, Line};
 use crate::nt;
@@ -6,8 +6,7 @@ use crate::ring::{Ring, RingPtr};
 
 // Positions are in bytes. `head` can end inside an element, and the consumer reads only the
 // whole elements before it.
-// `pub` only so `ProducerPolicy` can name it; the module is private.
-pub struct Shared<const N: usize> {
+pub(crate) struct Shared<const N: usize> {
     pub(crate) rings: [Ring; N], // all of one length
     pub(crate) head: CachePadded<AtomicU64>,
     pub(crate) tail: CachePadded<AtomicU64>,
@@ -36,17 +35,6 @@ impl<const N: usize> Shared<N> {
         }
         // Orders the non-temporal stores before whatever hands the ends to other threads.
         nt::fence();
-    }
-
-    /// Makes the bytes before `written` visible to the consumer.
-    pub(crate) fn publish(&self, written: u64) {
-        // Relaxed: only the producer writes `head`.
-        if self.head.0.load(Ordering::Relaxed) == written {
-            return;
-        }
-        // The fence orders the non-temporal stores before it, the Release store the plain ones.
-        nt::fence();
-        self.head.0.store(written, Ordering::Release);
     }
 }
 

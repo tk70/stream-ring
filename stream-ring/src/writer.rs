@@ -10,10 +10,17 @@ use crate::ring::RingPtr;
 /// non-temporal stores.
 ///
 /// The caller keeps the staging lines and the rings where its cache lines want them, and passes
-/// them in. It checks room, and decides when the consumer gets to see `written`.
+/// them in. It checks room, and decides what of `written` the consumer gets to see, and when.
 pub(crate) struct Writer {
     staged: u64,  // nonzero only while `written` is a multiple of LINE_BYTES
     written: u64, // end of the bytes in the rings
+}
+
+/// A position of a [`Writer`]'s stream, from [`Writer::mark`].
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    written: u64,
+    staged: u64,
 }
 
 impl Writer {
@@ -24,10 +31,43 @@ impl Writer {
         }
     }
 
+    /// Bytes staged, after `written`.
+    #[inline]
+    pub(crate) fn staged(&self) -> u64 {
+        self.staged
+    }
+
     /// End of the bytes in the rings: what the consumer may be given.
     #[inline]
     pub(crate) fn written(&self) -> u64 {
         self.written
+    }
+
+    /// Where the stream is, for [`roll_back`](Self::roll_back) to return to.
+    #[inline]
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            written: self.written,
+            staged: self.staged,
+        }
+    }
+
+    /// Returns to `mark`, dropping what was appended since: for a write whose `fill` panicked.
+    /// What lies past the end in the rings or the staging line is garbage nobody reads.
+    ///
+    /// The bytes staged at `mark` may be gone from the staging line: once their line went to the
+    /// rings, staging took later elements. Then the rings hold them, so they stay written, and
+    /// the line is left partly visible, as after `flush_staged`. `append` records the state as
+    /// soon as it sends a staged line, so `written` tells whether it did.
+    #[inline]
+    pub(crate) fn roll_back(&mut self, mark: Mark) {
+        if mark.staged != 0 && self.written != mark.written {
+            self.written = mark.written + mark.staged;
+            self.staged = 0;
+        } else {
+            self.written = mark.written;
+            self.staged = mark.staged;
+        }
     }
 
     /// Bytes that can be written while the consumer is at `tail`, in rings of `capacity` bytes.
@@ -42,8 +82,8 @@ impl Writer {
         ring_room - self.staged
     }
 
-    /// Writes `len` elements from each of `input`, and returns whether `written` moved.
-    /// `before_emit` gets `written` before the first non-temporal store.
+    /// Writes `len` elements from each of `input`, and returns whether `written` moved. Never
+    /// publishes.
     ///
     /// # Safety
     /// Each of `input` points at `len` elements, which take at most [`room`](Self::room) bytes.
@@ -55,7 +95,6 @@ impl Writer {
         rings: &[RingPtr; N],
         input: [*const T; N],
         len: usize,
-        before_emit: impl FnOnce(u64),
     ) -> bool {
         let byte_len = (len * size_of::<T>()) as u64;
 
@@ -66,13 +105,7 @@ impl Writer {
         }
 
         let written = self.written;
-        self.write_slow(
-            staging,
-            rings,
-            input.map(|p| p.cast()),
-            byte_len,
-            before_emit,
-        );
+        self.write_slow(staging, rings, input.map(|p| p.cast()), byte_len);
         self.written != written
     }
 
@@ -84,7 +117,6 @@ impl Writer {
         rings: &[RingPtr; N],
         input: [*const u8; N],
         byte_len: u64,
-        before_emit: impl FnOnce(u64),
     ) {
         debug_assert!(self.staged == 0 || self.staged + byte_len >= LINE_BYTES);
 
@@ -101,8 +133,6 @@ impl Writer {
             copy_to_rings(rings, input, head, count);
             head += count;
         }
-
-        before_emit(self.written);
 
         // If staging has started, keep staging until the line is full.
         if self.staged != 0 {
@@ -139,7 +169,6 @@ impl Writer {
         staging: &mut [Line; N],
         rings: &[RingPtr; N],
         value: [T; N],
-        before_emit: impl FnOnce(u64),
     ) -> bool {
         let size = size_of::<T>() as u64;
         debug_assert!(size.is_power_of_two() && size <= LINE_BYTES);
@@ -152,33 +181,136 @@ impl Writer {
         if partially_visible != 0 {
             cold_path();
             debug_assert!(self.staged == 0);
-            for (ring, v) in rings.iter().zip(value) {
-                unsafe { ring.at(head).cast::<T>().write(v) };
+            for channel in 0..N {
+                unsafe { rings[channel].at(head).cast::<T>().write(value[channel]) };
             }
             self.written = head + size;
             return true;
         }
 
         // Stage. Read `staged` once: the compiler can't tell the writes leave it unchanged.
-        let at = self.staged as usize;
-        for (line, v) in staging.iter_mut().zip(value) {
-            unsafe { line.0.as_mut_ptr().add(at).cast::<T>().write(v) };
-        }
+        let staged = self.staged;
+        stage_element(
+            staged_lines_mut::<T, N>(staging),
+            (staged / size) as usize,
+            value,
+        );
 
-        self.staged += size;
-        if self.staged < LINE_BYTES {
+        if staged + size < LINE_BYTES {
             // Nothing reaches the rings.
+            self.staged = staged + size;
             return false;
         }
 
-        before_emit(head);
-
-        // The line is full. Emit it with non-temporal stores, which need the fence.
-        emit_line(rings, staged_lines(staging), 0, head);
-        self.staged = 0;
-        self.written = head + LINE_BYTES;
-
+        self.emit_staged(staging, rings);
         true
+    }
+
+    // The staging line, full, to the rings with non-temporal stores. Out of line: once a line of
+    // pushes, and its stores for `N` rings would keep `write_single` from inlining.
+    #[inline(never)]
+    fn emit_staged<const N: usize>(&mut self, staging: &[Line; N], rings: &[RingPtr; N]) {
+        emit_line(rings, staged_lines(staging), 0, self.written);
+        self.staged = 0;
+        self.written += LINE_BYTES;
+    }
+
+    /// Appends `n` elements, element `i` from `f(i)`, after what is written and staged. Elements
+    /// go to the staging line, whole lines straight to the rings with non-temporal stores. Never
+    /// publishes.
+    ///
+    /// State is read once and written back once, so `f`'s stores can't make the compiler reload
+    /// it, and once more when a staged line goes to the rings. So if `f` panics, the state holds
+    /// what was there before this call, or more, and the staging line agrees with it: the
+    /// elements of this call are lost, the bytes past the end are garbage, and
+    /// [`roll_back`](Self::roll_back) can return to a mark taken before.
+    ///
+    /// # Safety
+    /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`, and the stream position is a
+    /// multiple of it. `n` elements take at most [`room`](Self::room) bytes. `rings` are alive, and
+    /// are the rings `staging` stages for.
+    #[inline(always)]
+    pub(crate) unsafe fn append<T: Copy, const N: usize>(
+        &mut self,
+        staging: &mut [Line; N],
+        rings: &[RingPtr; N],
+        n: usize,
+        mut f: impl FnMut(usize) -> [T; N],
+    ) {
+        let size = size_of::<T>() as u64;
+        let per_line = (LINE_BYTES / size) as usize;
+        debug_assert!(size.is_power_of_two() && size <= LINE_BYTES);
+
+        let mut written = self.written;
+        let mut staged = self.staged;
+        debug_assert!((written + staged).is_multiple_of(size));
+        let lines = staged_lines_mut::<T, N>(staging);
+        let src = lines.map(|line| line.cast_const().cast::<u8>());
+        let mut i = 0;
+
+        // The user might have used `flush` leaving the line partially visible. Finish it with plain stores.
+        if !written.is_multiple_of(LINE_BYTES) {
+            cold_path();
+            debug_assert!(staged == 0);
+            while i < n && !written.is_multiple_of(LINE_BYTES) {
+                let value = f(i);
+                for channel in 0..N {
+                    unsafe { rings[channel].at(written).cast::<T>().write(value[channel]) };
+                }
+                written += size;
+                i += 1;
+            }
+        }
+
+        // If staging has started, keep staging until the line is full, or the elements run out.
+        if staged != 0 {
+            let mut at = (staged / size) as usize;
+            while i < n && at < per_line {
+                stage_element(lines, at, f(i));
+                at += 1;
+                i += 1;
+            }
+            if at < per_line {
+                self.written = written;
+                self.staged = (at as u64) * size;
+                return;
+            }
+            emit_line(rings, src, 0, written);
+            written += LINE_BYTES;
+            staged = 0;
+            // Staging takes later elements now, over the bytes staged before: recorded, for
+            // `roll_back` after a panic in `f`.
+            self.written = written;
+            self.staged = 0;
+        }
+
+        // Whole lines: put together in a local, which the compiler can keep in registers, then
+        // stored straight from it with non-temporal stores.
+        while n - i >= per_line {
+            let mut line = [const { Line::UNINIT }; N];
+            let local = staged_lines_mut::<T, N>(&mut line);
+            for k in 0..per_line {
+                stage_element(local, k, f(i + k));
+            }
+            for channel in 0..N {
+                // SAFETY: a whole line, written above; the ring's line at `written` is aligned.
+                unsafe { nt::store_line_value(rings[channel].at(written), local[channel].cast()) };
+            }
+            written += LINE_BYTES;
+            i += per_line;
+        }
+
+        // Stage what is left.
+        let mut at = 0;
+        while i < n {
+            stage_element(lines, at, f(i));
+            at += 1;
+            i += 1;
+        }
+        staged += (at as u64) * size;
+
+        self.written = written;
+        self.staged = staged;
     }
 
     /// Writes the staged bytes to the rings with plain stores, after `written`, and returns
@@ -222,6 +354,24 @@ impl Writer {
 
 fn staged_lines<const N: usize>(staging: &[Line; N]) -> [*const u8; N] {
     core::array::from_fn(|channel| staging[channel].0.as_ptr().cast())
+}
+
+// The staging lines as slots of `T`, for `append`.
+#[inline(always)]
+fn staged_lines_mut<T, const N: usize>(staging: &mut [Line; N]) -> [*mut T; N] {
+    core::array::from_fn(|channel| staging[channel].0.as_mut_ptr().cast())
+}
+
+// Writes `value` to slot `at` of each channel's staging line.
+#[inline(always)]
+fn stage_element<T: Copy, const N: usize>(lines: [*mut T; N], at: usize, value: [T; N]) {
+    debug_assert!((at + 1) * size_of::<T>() <= LINE_BYTES as usize);
+    // Indexed, not zipped: `array::IntoIter` keeps `value` in memory, and reads it back with
+    // loads that the stores before them can't forward to.
+    for channel in 0..N {
+        // SAFETY: inside the line, and aligned: the line is, and `T` is a power of two in size.
+        unsafe { lines[channel].add(at).write(value[channel]) };
+    }
 }
 
 fn emit_line<const N: usize>(

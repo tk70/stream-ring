@@ -1,46 +1,72 @@
 use std::{hint, thread};
 
-use stream_ring::lockstep::{Performance, ProducerPolicy, StreamRing, Visibility};
+use stream_ring::lockstep::{Producer, StreamRing};
 
-// Each under both policies: `Performance` holds back a line, which a full ring has to publish.
+// Each releasing after every push, and before: then the newest push waits, which a full ring has
+// to publish.
 #[test]
-fn thread_elements_visibility() {
-    thread_elements::<Visibility>();
+fn thread_elements_release_after() {
+    thread_elements::<false>();
 }
 
 #[test]
-fn thread_elements_performance() {
-    thread_elements::<Performance>();
+fn thread_elements_release_before() {
+    thread_elements::<true>();
 }
 
 #[test]
-fn thread_slices_visibility() {
-    thread_slices::<Visibility>();
+fn thread_slices_release_after() {
+    thread_slices::<false>();
 }
 
 #[test]
-fn thread_slices_performance() {
-    thread_slices::<Performance>();
+fn thread_slices_release_before() {
+    thread_slices::<true>();
 }
 
 #[test]
-fn thread_odd_sized_elements_visibility() {
-    thread_odd_sized_elements::<Visibility>();
+fn thread_odd_sized_elements_release_after() {
+    thread_odd_sized_elements::<false>();
 }
 
 #[test]
-fn thread_odd_sized_elements_performance() {
-    thread_odd_sized_elements::<Performance>();
+fn thread_odd_sized_elements_release_before() {
+    thread_odd_sized_elements::<true>();
 }
 
-fn thread_elements<P: ProducerPolicy + Send + 'static>() {
-    const COUNT: u32 = 1000_000;
-    let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
+#[test]
+fn thread_writes_release_after() {
+    thread_writes::<false>();
+}
+
+#[test]
+fn thread_writes_release_before() {
+    thread_writes::<true>();
+}
+
+// `push`, with a release before it or after it, as `BEFORE` says.
+fn released<T: Copy, const N: usize, const BEFORE: bool, R>(
+    producer: &mut Producer<T, N>,
+    push: impl FnOnce(&mut Producer<T, N>) -> R,
+) -> R {
+    if BEFORE {
+        producer.release();
+    }
+    let result = push(producer);
+    if !BEFORE {
+        producer.release();
+    }
+    result
+}
+
+fn thread_elements<const BEFORE: bool>() {
+    const COUNT: u32 = 1_000_000;
+    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(64);
 
     let writer = thread::spawn(move || {
         let mut sent = 0;
         while sent < COUNT {
-            if producer.push([sent, !sent]) {
+            if released::<_, 2, BEFORE, _>(&mut producer, |p| p.push([sent, !sent])) {
                 sent += 1;
             } else {
                 hint::spin_loop();
@@ -62,9 +88,9 @@ fn thread_elements<P: ProducerPolicy + Send + 'static>() {
     writer.join().unwrap();
 }
 
-fn thread_slices<P: ProducerPolicy + Send + 'static>() {
-    const COUNT: usize = 1000_000;
-    let (mut producer, mut consumer) = StreamRing::<u32, 2, P>::new(64);
+fn thread_slices<const BEFORE: bool>() {
+    const COUNT: usize = 1_000_000;
+    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(64);
 
     let writer = thread::spawn(move || {
         let data: Vec<u32> = (0..COUNT as u32).collect();
@@ -72,7 +98,9 @@ fn thread_slices<P: ProducerPolicy + Send + 'static>() {
         let mut sent = 0;
         while sent < COUNT {
             let end = (sent + 7).min(COUNT);
-            sent += producer.push_partial_slice(&[&data[sent..end], &inverted[sent..end]]);
+            sent += released::<_, 2, BEFORE, _>(&mut producer, |p| {
+                p.push_partial_slice(&[&data[sent..end], &inverted[sent..end]])
+            });
         }
         producer.flush();
     });
@@ -102,16 +130,18 @@ impl OddSizedType {
 
 // Pushes of 1 to 40 elements, some spanning several lines, and a flush after every 8th push,
 // which leaves a line partly visible.
-fn thread_odd_sized_elements<P: ProducerPolicy + Send + 'static>() {
+fn thread_odd_sized_elements<const BEFORE: bool>() {
     const COUNT: u32 = 300_000;
-    let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1, P>::new(40);
+    let (mut producer, mut consumer) = StreamRing::<OddSizedType, 1>::new(40);
 
     let writer = thread::spawn(move || {
         let data: Vec<OddSizedType> = (0..COUNT).map(OddSizedType::nth).collect();
         let (mut sent, mut pushes) = (0, 0);
         while sent < data.len() {
             let end = (sent + 1 + pushes % 40).min(data.len());
-            if producer.push_entire_slice(&[&data[sent..end]]) {
+            if released::<_, 1, BEFORE, _>(&mut producer, |p| {
+                p.push_entire_slice(&[&data[sent..end]])
+            }) {
                 sent = end;
                 pushes += 1;
                 if pushes.is_multiple_of(8) {
@@ -132,6 +162,65 @@ fn thread_odd_sized_elements<P: ProducerPolicy + Send + 'static>() {
             assert_eq!(*value, OddSizedType::nth(received + i as u32));
         }
         received += n as u32;
+    }
+    writer.join().unwrap();
+}
+
+// Writes of 1 to 61 elements of 8 bytes, each in three segments, appended either way, so they end
+// inside lines and wrap the ring. The consumer reads whole writes only: a write that is visible
+// at all is visible whole.
+fn thread_writes<const BEFORE: bool>() {
+    const COUNT: u64 = 1_000_000;
+    let (mut producer, mut consumer) = StreamRing::<u64, 2>::new(96);
+
+    let writer = thread::spawn(move || {
+        let (mut sent, mut writes) = (0u64, 0u64);
+        while sent < COUNT {
+            let len = (1 + writes % 61).min(COUNT - sent) as usize;
+            let (a, b) = (len / 3, 2 * len / 3);
+            let base = sent;
+            let wrote = released::<_, 2, BEFORE, _>(&mut producer, |p| {
+                p.write(len, |w| {
+                    w.append_with(a, |i| [base + i as u64, !(base + i as u64)]);
+                    let middle: Vec<u64> = (base + a as u64..base + b as u64).collect();
+                    w.append_map(&middle, |&v| [v, !v]);
+                    w.append_with(len - b, |i| {
+                        let v = base + (b + i) as u64;
+                        [v, !v]
+                    });
+                })
+            });
+            if wrote {
+                sent += len as u64;
+                writes += 1;
+            } else {
+                hint::spin_loop();
+            }
+        }
+        producer.flush();
+    });
+
+    let mut received = 0u64;
+    let mut writes = 0u64;
+    while received < COUNT {
+        let len = (1 + writes % 61).min(COUNT - received) as usize;
+        let (mut a, mut b) = (vec![0; len], vec![0; len]);
+        let slots = consumer.slots();
+        // Whole writes only: what is visible ends on a write's end.
+        assert!(
+            slots == 0 || slots >= len,
+            "a write seen in part: {slots} of {len}"
+        );
+        if consumer.pop_entire_slice(&mut [&mut a, &mut b]) {
+            for i in 0..len {
+                assert_eq!(a[i], received + i as u64);
+                assert_eq!(b[i], !a[i]);
+            }
+            received += len as u64;
+            writes += 1;
+        } else {
+            hint::spin_loop();
+        }
     }
     writer.join().unwrap();
 }
