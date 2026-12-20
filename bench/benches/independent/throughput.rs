@@ -1,3 +1,7 @@
+// This is not a fair benchmark for rtrb, since it does not have a multichannel functionality:
+// it will be punished for multiple separate atomic cursor updates per channel.
+// Keeping it for symmetry, though.
+//
 // Throughput of a producer and a consumer thread streaming through rings of `CHANNELS` channels,
 // for stream-ring's independent rings and for an rtrb ring for each channel, through the same
 // calls. The lines are those of the lockstep benchmark: the same 128 MiB a round, cut into a
