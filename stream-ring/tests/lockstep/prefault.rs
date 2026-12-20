@@ -63,7 +63,7 @@ fn starts_empty_performance() {
 // elsewhere, popped samples included.
 #[test]
 fn pushes_overwrite_fill_in_place() {
-    let (mut producer, mut consumer) = StreamRing::<f32, 2>::new_prefaulted(32, 0.0);
+    let (mut producer, mut consumer) = StreamRing::<f32, 2, Visibility>::new_prefaulted(32, 0.0);
     assert!(
         producer.push_entire_slice(&[&[1.0, 2.0, 3.0, 4.0, 5.0], &[-1.0, -2.0, -3.0, -4.0, -5.0]])
     );

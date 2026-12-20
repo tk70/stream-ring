@@ -28,7 +28,7 @@ const fn elem_bytes<T, const N: usize>() -> u64 {
 pub struct StreamRing<
     T: Copy,
     const N: usize,
-    P: ProducerPolicy = Visibility,
+    P: ProducerPolicy = Performance,
     C: ConsumerPolicy = Auto,
 >(PhantomData<(T, P, C)>);
 
@@ -73,7 +73,7 @@ impl<T: Copy, const N: usize, P: ProducerPolicy, C: ConsumerPolicy> StreamRing<T
     }
 }
 
-pub struct Producer<T: Copy, const N: usize, P: ProducerPolicy = Visibility> {
+pub struct Producer<T: Copy, const N: usize, P: ProducerPolicy = Performance> {
     raw: raw_producer::Producer<N, P>,
     _t: PhantomData<T>,
 }

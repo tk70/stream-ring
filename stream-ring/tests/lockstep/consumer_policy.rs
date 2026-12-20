@@ -13,7 +13,7 @@ use crate::model::{check_slices, model_with, skip_slices};
 #[test]
 fn default_consumer_policy_is_auto() {
     type Implicit = (
-        StreamRing<f32, 1>,
+        StreamRing<f32, 1, Visibility>,
         Consumer<f32, 1>,
         ReadChunk<'static, f32, 1>,
     );
@@ -23,7 +23,7 @@ fn default_consumer_policy_is_auto() {
         ReadChunk<'static, f32, 1, Auto>,
     );
     assert_eq!(TypeId::of::<Implicit>(), TypeId::of::<Explicit>());
-    let (_, _): (_, Consumer<f32, 1, Auto>) = StreamRing::<f32, 1>::new(8);
+    let (_, _): (_, Consumer<f32, 1, Auto>) = StreamRing::<f32, 1, Visibility>::new(8);
 }
 
 // Each policy reads the same stream back through every read path.
