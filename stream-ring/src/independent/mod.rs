@@ -88,7 +88,9 @@ impl<T: Copy> StreamRing<T> {
 /// channel: they hold room nothing else frees.
 pub struct Producer<T: Copy> {
     raw: raw_producer::Producer,
-    _t: PhantomData<T>,
+    // Invariant in `T`: a `Producer<&'static str>` that could pass for a `Producer<&'a str>` would
+    // take a `&'a str` that the consumer pops as `&'static`.
+    _t: PhantomData<(T, fn(T))>,
 }
 
 impl<T: Copy> Producer<T> {
@@ -419,3 +421,12 @@ impl<T: Copy> ReadChunk<'_, T> {
 /// ```
 #[cfg(doctest)]
 pub struct RejectedElements;
+
+/// ```compile_fail,E0505
+/// let (mut producer, _consumer) = stream_ring::independent::StreamRing::<&'static str>::new(&[64]);
+/// let text = String::from("freed before the consumer pops it");
+/// producer.push(0, &text);
+/// drop(text);
+/// ```
+#[cfg(doctest)]
+pub struct RejectedLifetimes;

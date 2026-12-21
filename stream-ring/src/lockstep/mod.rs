@@ -87,7 +87,9 @@ impl<T: Copy, const N: usize, C: ConsumerPolicy> StreamRing<T, N, C> {
 /// staged bytes hold room nothing else frees.
 pub struct Producer<T: Copy, const N: usize> {
     raw: raw_producer::Producer<N>,
-    _t: PhantomData<T>,
+    // Invariant in `T`: a `Producer<&'static str>` that could pass for a `Producer<&'a str>` would
+    // take a `&'a str` that the consumer pops as `&'static`.
+    _t: PhantomData<(T, fn(T))>,
 }
 
 impl<T: Copy, const N: usize> Producer<T, N> {
@@ -398,3 +400,12 @@ fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
 /// ```
 #[cfg(doctest)]
 pub struct RejectedElements;
+
+/// ```compile_fail,E0505
+/// let (mut producer, _consumer) = stream_ring::lockstep::StreamRing::<&'static str, 1>::new(64);
+/// let text = String::from("freed before the consumer pops it");
+/// producer.push([&text]);
+/// drop(text);
+/// ```
+#[cfg(doctest)]
+pub struct RejectedLifetimes;
