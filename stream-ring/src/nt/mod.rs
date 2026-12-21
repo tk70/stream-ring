@@ -6,6 +6,7 @@
 //! | | x86_64 | aarch64 | elsewhere |
 //! |---|---|---|---|
 //! | [`store_line`] | `MOVNTDQ`, the widest the build enables | `STNP` | plain stores |
+//! | [`store_32`] | `VMOVNTDQ` with AVX, else two `MOVNTDQ` | one `STNP` of two Q registers | plain stores |
 //! | [`fence`] | `SFENCE` | `DMB ISHST` | nothing |
 //! | [`load_bytes`] | memcpy, then `CLFLUSHOPT` if the CPU has it | plain loads, each line after `PRFM PLDL1STRM` | plain loads |
 //! | [`copy_line`] | plain loads | plain loads | plain loads |
@@ -40,6 +41,27 @@ pub unsafe fn store_line(dst: *mut u8, src: *const u8) {
     unsafe { imp::store_line(dst, src) }
 }
 
+/// Bytes [`store_32`] writes, and the alignment its destination needs.
+pub const STORE_32_BYTES: usize = 32;
+
+/// Writes the [`STORE_32_BYTES`] at `src` to `dst` with non-temporal stores: a piece of a line,
+/// for copies whose runs don't start or end on line boundaries.
+///
+/// The stores go to memory whole only for lines written whole, and soon: a run of `store_32`s to
+/// consecutive addresses, with nothing else stored in between, writes whole every line it covers
+/// but the first and last. Interleaving runs to several places, or leaving a line part written,
+/// can cost a partial write to memory, or a read of the line, which is what non-temporal stores
+/// are there to avoid.
+///
+/// # Safety
+/// `src` is valid for reads and `dst` for writes of [`STORE_32_BYTES`] bytes, `dst` is aligned to
+/// [`STORE_32_BYTES`], and they don't overlap. Every byte of `src` is initialized: on some targets
+/// the bytes pass through vector values.
+#[inline(always)]
+pub unsafe fn store_32(dst: *mut u8, src: *const u8) {
+    unsafe { imp::store_32(dst, src) }
+}
+
 /// [`store_line`] for a line the caller has just put together, in a local the compiler can keep in
 /// registers: the stores take their values from Rust loads it can forward, rather than from loads
 /// in the asm, which force the line through memory. The same stores as [`store_line`].
@@ -53,8 +75,8 @@ pub(crate) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
 }
 
 /// Orders the non-temporal stores before it before the stores after it: call it between
-/// [`store_line`]s and the Release store that publishes them. x86_64's non-temporal stores are
-/// weakly ordered, so a Release store alone doesn't order them.
+/// [`store_line`]s or [`store_32`]s and the Release store that publishes them. x86_64's
+/// non-temporal stores are weakly ordered, so a Release store alone doesn't order them.
 #[inline(always)]
 pub fn fence() {
     imp::fence();

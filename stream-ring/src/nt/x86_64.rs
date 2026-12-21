@@ -46,6 +46,24 @@ pub(super) unsafe fn store_line(dst: *mut u8, src: *const u8) {
     }
 }
 
+// The 256-bit stream store needs only AVX. Builds with AVX-512 use it too: 32 bytes are half a
+// 512-bit store.
+#[cfg(target_feature = "avx")]
+#[inline(always)]
+pub(super) unsafe fn store_32(dst: *mut u8, src: *const u8) {
+    unsafe { _mm256_stream_si256(dst.cast(), _mm256_loadu_si256(src.cast())) };
+}
+
+#[cfg(not(target_feature = "avx"))]
+#[inline(always)]
+pub(super) unsafe fn store_32(dst: *mut u8, src: *const u8) {
+    let (dst, src) = (dst.cast::<__m128i>(), src.cast::<__m128i>());
+    unsafe {
+        _mm_stream_si128(dst, _mm_loadu_si128(src));
+        _mm_stream_si128(dst.add(1), _mm_loadu_si128(src.add(1)));
+    }
+}
+
 #[inline(always)]
 pub(super) fn fence() {
     // SAFETY: SSE is part of the x86_64 baseline. The call still needs `unsafe`: only a

@@ -3,11 +3,16 @@
 
 use core::ptr;
 
-use super::{CACHE_LINE_BYTES, LINE_BYTES};
+use super::{CACHE_LINE_BYTES, LINE_BYTES, STORE_32_BYTES};
 
 #[inline(always)]
 pub(super) unsafe fn store_line(dst: *mut u8, src: *const u8) {
     unsafe { ptr::copy_nonoverlapping(src, dst, LINE_BYTES) };
+}
+
+#[inline(always)]
+pub(super) unsafe fn store_32(dst: *mut u8, src: *const u8) {
+    unsafe { ptr::copy_nonoverlapping(src, dst, STORE_32_BYTES) };
 }
 
 #[inline(always)]

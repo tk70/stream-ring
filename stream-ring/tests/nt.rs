@@ -81,6 +81,43 @@ fn store_line_stores_one_line() {
     }
 }
 
+// From sources at a few alignments, to every 32-byte boundary in two lines: exactly the 32 bytes
+// land, and nothing around them.
+#[test]
+fn store_32_stores_32_bytes() {
+    let src = Lines::numbered();
+    for src_offset in [0, 1, 16, 32, 63] {
+        for dst_offset in (0..=2 * 128).step_by(STORE_32_BYTES).take(8) {
+            let mut dst = Lines([0; 4 * 64]);
+            unsafe {
+                store_32(
+                    dst.0.as_mut_ptr().add(dst_offset),
+                    src.0.as_ptr().add(src_offset),
+                )
+            };
+            fence();
+            let at = format!("from {src_offset}, to {dst_offset}");
+            assert_eq!(dst.0[dst_offset..][..32], src.0[src_offset..][..32], "{at}");
+            assert!(dst.untouched_around(dst_offset, 32), "{at}");
+        }
+    }
+}
+
+// A run of 32-byte stores from an offset inside a line, as a copy into a mapped buffer makes:
+// every byte of the run lands, in order.
+#[test]
+fn store_32_runs_copy_across_lines() {
+    let src = Lines::numbered();
+    let mut dst = Lines([0; 4 * 64]);
+    let (at, len) = (32, 6 * STORE_32_BYTES);
+    for k in (0..len).step_by(STORE_32_BYTES) {
+        unsafe { store_32(dst.0.as_mut_ptr().add(at + k), src.0.as_ptr().add(k)) };
+    }
+    fence();
+    assert_eq!(dst.0[at..][..len], src.0[..len]);
+    assert!(dst.untouched_around(at, len));
+}
+
 // Flushing lines just written, from anywhere in them, loses nothing.
 #[test]
 fn flush_line_keeps_data() {

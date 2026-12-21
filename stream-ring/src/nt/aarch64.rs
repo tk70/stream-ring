@@ -28,6 +28,29 @@ pub(super) unsafe fn store_line(dst: *mut u8, src: *const u8) {
     }
 }
 
+// The loads are Rust's, so the compiler can schedule them ahead, or forward a value just put
+// together. `dst` needs no alignment, but `STNP` on two lines at once would leave both part written.
+#[inline(always)]
+pub(super) unsafe fn store_32(dst: *mut u8, src: *const u8) {
+    use core::arch::aarch64::uint8x16_t;
+    // SAFETY: the caller's: `src` holds 32 bytes.
+    let (low, high): (uint8x16_t, uint8x16_t) = unsafe {
+        (
+            ptr::read_unaligned(src.cast()),
+            ptr::read_unaligned(src.add(16).cast()),
+        )
+    };
+    unsafe {
+        asm!(
+            "stnp {0:q}, {1:q}, [{dst}]",
+            in(vreg) low,
+            in(vreg) high,
+            dst = in(reg) dst,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 #[inline(always)]
 pub(super) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
     use core::arch::aarch64::uint8x16_t;
