@@ -4,19 +4,26 @@
 //! benchmark, with the ring cut into `CHANNELS` channels. The producer and the consumer run on
 //! cores of their own, which share the last-level cache. For each working set and ring:
 //!
-//! 0. Warm-up: the ring is made prefaulted. Then read the working set until it's cached, then 1
-//!    untimed a few times, the consumer popping those halves as it does in 2. Then both threads
-//!    wait on a spin barrier, which the main thread opens for the two at once.
-//! 1. Producer: push half the working set's blocks into the ring in their order, a block at a time
+//! 0. Warm-up: the ring is made prefaulted. Then read the working set until it's cached.
+//! 1. Producer: read what 3 pushes, the same way, and sum it, without pushing: half the working
+//!    set's blocks in their order, a block at a time (a channel's share of a half at most). The
+//!    two halves take turns, as many as in 4, timed as a whole. Nothing streams, so only the reads
+//!    themselves evict the working set.
+//! 2. Warm-up: 3 untimed a few times, the consumer popping those halves as it does in 4. Then both
+//!    threads wait on a spin barrier, which the main thread opens for the two at once.
+//! 3. Producer: push half the working set's blocks into the ring in their order, a block at a time
 //!    (a channel's share of a half at most): one slice each, a single push for one-word blocks,
 //!    into every channel in turn, then a release. The two halves take turns.
-//! 2. Repeat 1, timed as a whole from the barrier, then flush once.
+//! 4. Repeat 3, timed as a whole from the barrier, then flush once.
 //!
 //! Meanwhile the consumer waits for each half to be in, then pops it in 8 KiB slices into a buffer
 //! that stays in L1, from every channel in turn, then releases, and sums them: every two
-//! iterations add up to the working set's sum. It times the pops of each half of 2, not the waits,
+//! iterations add up to the working set's sum. It times the pops of each half of 4, not the waits,
 //! which time the producer. The ring holds every push of a run, so the producer never waits for the
 //! consumer.
+//!
+//! 4 less 1 is what streaming adds to the reads: the pushes, and the reads' misses on what the ring
+//! evicted.
 
 use std::hint;
 use std::time::{Duration, Instant};
@@ -30,23 +37,28 @@ const ITERATIONS: usize = 32; // timed streams a run
 const WARM_UP_ITERATIONS: usize = 4; // untimed ones before them
 const WARM_UP: Duration = Duration::from_millis(10);
 const POP_WORDS: usize = 256; // 8 KiB slices the consumer pops a half in, into a buffer in L1
-const COLUMNS: [&str; 2] = ["read+stream", "consumed"];
+const COLUMNS: [&str; 3] = ["read", "read+stream", "consumed"];
 
 // Printed before the runs.
 const LEGEND: &str = "\
 Each run:
-  0. warm-up: prefault the ring, read the working set until it's cached, 1 untimed, the
-     consumer popping those halves; then both wait on a spin barrier and start 2 together
-  1. producer: push half the working set's blocks into the ring in their order, a block at a
+  0. warm-up: prefault the ring, read the working set until it's cached
+  1. producer: read what 3 pushes, the same way, and sum it, without pushing; the two halves
+     take turns, as many as in 4
+  2. warm-up: 3 untimed, the consumer popping those halves; then both wait on a spin barrier
+     and start 4 together
+  3. producer: push half the working set's blocks into the ring in their order, a block at a
      time (a channel's share of a half at most): one slice each, a single push for one-word
      blocks, into every channel in turn, then a release; the two halves take turns
-  2. repeat 1, then flush once
+  4. repeat 3, then flush once
 Meanwhile the consumer waits for each half, pops it in 8 KiB slices, from every channel in
 turn, then releases, and sums them. The ring holds every push of a run, so the producer never
 waits for the consumer.
 Columns, µs, mean of a run's iterations, median of the rounds:
-  read+stream  1
-  consumed     the consumer popping and summing 1's half, not waiting for it: the waits time
+  read         1: nothing streams, so only the reads themselves evict the working set
+  read+stream  4; less read, what streaming adds: the pushes, and the reads' misses on what
+               the ring evicted
+  consumed     the consumer popping and summing 4's half, not waiting for it: the waits time
                the producer
 Blocks: equal runs of words, read in a shuffled order. 1 reads the working set straight through,
 one per word is a full shuffle.
@@ -95,10 +107,10 @@ impl Benchmarks {
 
     fn run<R: Ring>(&mut self, mib: f64, r: f64) {
         let bytes = (mib * (1 << 20) as f64) as usize;
-        let (stream, consume, set) = benchmark::<R>(self.cpus, bytes, r);
+        let (read, stream, consume, set) = benchmark::<R>(self.cpus, bytes, r);
         let name = format!("{mib} MiB, {} blocks / {}", set.starts.len(), R::NAME);
         self.working_sets.push(set);
-        let us = [stream, consume].map(|seconds| seconds * 1e6);
+        let us = [read, stream, consume].map(|seconds| seconds * 1e6);
         match self.lines.iter_mut().find(|line| line.name == name) {
             Some(line) => {
                 for (column, us) in line.us.iter_mut().zip(us) {
@@ -142,18 +154,21 @@ impl Benchmarks {
     }
 }
 
-// Seconds a stream of half a working set of `bytes` takes, a mean over `ITERATIONS`: the words of
-// half its blocks pushed a block at a time (a channel's share of a half at most), into every
-// channel in turn, the halves taking turns. The ring is flushed once, after them. Every channel
-// holds its share of every push of the run, and is prefaulted. The stream is timed from the
-// barrier the two threads meet at once their warm-up halves are through. Then seconds the consumer
-// takes for each of those halves, a mean too: it waits until every channel's share of a half is
-// in, then pops them in `POP_WORDS` slices, from every channel in turn, and sums them, and only
-// that is timed. The working set is made on the producer's CPU and returned.
-fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, WorkingSet) {
+// Seconds a read of half a working set of `bytes` takes alone, then a stream of it, each a mean
+// over `ITERATIONS`: the words of half its blocks read, or pushed, a block at a time (a channel's
+// share of a half at most), into every channel in turn, the halves taking turns. The reads come
+// first, once the working set is cached, before anything is pushed. The ring is flushed once,
+// after the stream. Every channel holds its share of every push of the run, and is prefaulted. The
+// stream is timed from the barrier the two threads meet at once their warm-up halves are through.
+// Then seconds the consumer takes for each of those halves, a mean too: it waits until every
+// channel's share of a half is in, then pops them in `POP_WORDS` slices, from every channel in
+// turn, and sums them, and only that is timed. The working set is made on the producer's CPU and
+// returned.
+fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, f64, WorkingSet) {
     let half = bytes / size_of::<Word>() / 2;
     let share = half / CHANNELS; // of each channel
     let iterations = WARM_UP_ITERATIONS + ITERATIONS;
+    assert_eq!(ITERATIONS % 2, 0, "every half is read as often");
     assert_eq!(iterations % 2, 0, "every half is streamed as often");
     assert_eq!(
         share % POP_WORDS,
@@ -163,7 +178,7 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
     // Every push of the run fits, so the producer never waits for the consumer.
     let (producer, consumer) = R::new_prefaulted(CHANNELS, iterations * share, Word([0; 4]));
 
-    let ((streaming, set), (sum, consuming)) = harness::run(
+    let ((reading, streaming, set), (sum, consuming)) = harness::run(
         cpus,
         (producer, consumer),
         |mut producer, start| {
@@ -192,6 +207,15 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
                     stream::<false>(producer, &set.words, starts, len);
                 }
             };
+            // Adds what `stream_half` pushes to `sum`, read the same way, without pushing.
+            let read_half = |sum, k: usize| {
+                let starts = halves[k % 2];
+                if len == 1 {
+                    read_words::<true>(sum, &set.words, starts, len)
+                } else {
+                    read_words::<false>(sum, &set.words, starts, len)
+                }
+            };
             // Untimed reads, which also read `starts`, for at least `WARM_UP` and at least once. A
             // linear read leaves the first read in block order much slower than the next one.
             let warm_up = Instant::now();
@@ -201,6 +225,12 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
                     break;
                 }
             }
+            // The reads alone: nothing is pushed yet, so nothing the ring does evicts them.
+            let begin = Instant::now();
+            // Summed before the clock is read.
+            let sum = hint::black_box((0..ITERATIONS).fold(0, read_half));
+            let reading = begin.elapsed();
+            assert_eq!(sum, set.sum.wrapping_mul((ITERATIONS / 2) as u64));
             for k in 0..WARM_UP_ITERATIONS {
                 stream_half(&mut producer, k);
             }
@@ -214,7 +244,9 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
             }
             let streaming = begin.elapsed();
             producer.flush();
-            (streaming.as_secs_f64() / ITERATIONS as f64, set)
+            let [reading, streaming] =
+                [reading, streaming].map(|time| time.as_secs_f64() / ITERATIONS as f64);
+            (reading, streaming, set)
         },
         |mut consumer, start| {
             let mut buffer = [Word([0; 4]); POP_WORDS];
@@ -253,7 +285,7 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
         },
     );
     assert_eq!(sum, set.sum.wrapping_mul((iterations / 2) as u64));
-    (streaming, consuming, set)
+    (reading, streaming, consuming, set)
 }
 
 // Reads every block, in the order of `starts`, checking the sum.
@@ -263,6 +295,21 @@ fn read(set: &WorkingSet) {
         block.iter().fold(sum, add_word)
     });
     assert_eq!(sum, set.sum);
+}
+
+// Adds the `len` words of `words` from each of `starts` to `sum`, in that order: the reads `stream`
+// makes, without the pushes or the releases. A single word with `SINGLE`, which needs `len` to be
+// 1, a slice without.
+fn read_words<const SINGLE: bool>(sum: u64, words: &[Word], starts: &[u32], len: usize) -> u64 {
+    debug_assert!(!SINGLE || len == 1);
+    starts.iter().fold(sum, |sum, &start| {
+        let start = start as usize;
+        if SINGLE {
+            add_word(sum, &words[start])
+        } else {
+            words[start..start + len].iter().fold(sum, add_word)
+        }
+    })
 }
 
 // Pushes the `len` words of `words` from each of `starts`, in that order, into every channel in
