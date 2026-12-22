@@ -8,7 +8,7 @@ use core::marker::PhantomData;
 use core::slice;
 use std::sync::Arc;
 
-use crate::line::{self, line_of};
+use crate::line::{self, tiles_line};
 use crate::ring::{self, elements};
 
 pub use crate::ring::RawChannel;
@@ -23,8 +23,8 @@ const fn elem_bytes<T, const N: usize>() -> u64 {
 
 /// Creates a [`Producer`] and a [`Consumer`] for `N` synchronized channels of `T`.
 ///
-/// `N` must be positive. `T` must occupy 1–128 bytes with no padding
-/// or uninitialized bytes. `C` selects the
+/// `N` must be positive. `T` must have a nonzero size, an alignment of at
+/// most 128 bytes, and no padding or uninitialized bytes. `C` selects the
 /// [`ConsumerPolicy`] and defaults to [`Auto`].
 ///
 /// ```
@@ -37,7 +37,8 @@ pub struct StreamRing<T: Copy, const N: usize, C: ConsumerPolicy = Auto>(Phantom
 
 impl<T: Copy, const N: usize, C: ConsumerPolicy> StreamRing<T, N, C> {
     /// Creates an empty ring with room for at least `capacity` elements per channel.
-    /// Each channel's allocation rounds up to a power of two in bytes, at least 128.
+    /// Each channel's allocation rounds up to a power of two in bytes, at least 128
+    /// and at least one element.
     ///
     /// # Panics
     /// Panics if the allocation size overflows.
@@ -55,12 +56,13 @@ impl<T: Copy, const N: usize, C: ConsumerPolicy> StreamRing<T, N, C> {
     pub fn new_prefaulted(capacity: usize, fill: T) -> (Producer<T, N>, Consumer<T, N, C>) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let mut shared = Self::shared(capacity);
-        shared.fill(&line_of(fill));
+        shared.fill(fill);
         Self::split(shared)
     }
 
     fn shared(capacity: usize) -> shared::Shared<N> {
-        let bytes = (capacity as u64)
+        // At least one element: the smallest ring is a line, and an element can be larger.
+        let bytes = (capacity.max(1) as u64)
             .checked_mul(Producer::<T, N>::ELEM_BYTES)
             .expect("capacity overflow");
         shared::Shared::new(bytes)
@@ -102,8 +104,9 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// be too large after a release and drain.
     #[inline]
     pub fn push(&mut self, value: [T; N]) -> bool {
-        if const { Self::ELEM_BYTES.is_power_of_two() } {
-            // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
+        // A `const` condition, so `T` only ever compiles to one of the two.
+        if const { tiles_line::<T>() } {
+            // SAFETY: a power of two, at most a line.
             unsafe { self.raw.push_single(value) }
         } else {
             self.push_entire_slice(&value.each_ref().map(slice::from_ref))
@@ -144,7 +147,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     ///
     /// All segments appended by `fill` form one batch for [`release`](Self::release).
     /// Unused space remains free. If `fill` unwinds, the entire write is discarded.
-    /// Requires a power-of-two size for `T`.
+    /// Requires a power-of-two size for `T`, at most 128 bytes.
     ///
     /// ```
     /// use stream_ring::lockstep::StreamRing;
@@ -160,9 +163,13 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// ```
     #[inline]
     pub fn write(&mut self, len: usize, fill: impl FnOnce(&mut Appender<'_, T, N>)) -> bool {
-        const { assert!(size_of::<T>().is_power_of_two()) };
-        // SAFETY: a power of two, at most a line (checked by `elem_bytes`), and the `Appender`
-        // appends `T`s, at most `len`.
+        const {
+            assert!(
+                tiles_line::<T>(),
+                "`write` takes elements of a power-of-two size, at most 128 bytes"
+            )
+        };
+        // SAFETY: a power of two, at most a line, and the `Appender` appends `T`s, at most `len`.
         unsafe {
             self.raw.write::<T>(len, |raw| {
                 fill(&mut Appender {
@@ -506,7 +513,14 @@ fn channel_len<const N: usize>(lens: [usize; N]) -> usize {
 /// consumer.read_chunk(0).unwrap().as_raw(0);
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::lockstep::StreamRing::<[u8; 256], 1>::new(1);
+/// let (mut producer, _) = stream_ring::lockstep::StreamRing::<[u8; 256], 1>::new(1);
+/// producer.write(0, |_| {});
+/// ```
+/// ```compile_fail,E0080
+/// #[derive(Clone, Copy)]
+/// #[repr(align(256))]
+/// struct Overaligned([u8; 256]);
+/// stream_ring::lockstep::StreamRing::<Overaligned, 1>::new(1);
 /// ```
 /// ```compile_fail,E0080
 /// stream_ring::lockstep::StreamRing::<(), 1>::new(1);

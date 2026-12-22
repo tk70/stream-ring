@@ -1,5 +1,5 @@
 use std::fmt::Debug;
-use std::slice;
+use std::{array, slice};
 
 use stream_ring::lockstep::{Consumer, StreamRing};
 
@@ -31,6 +31,8 @@ fn every_slot_holds_fill() {
     holds_fill::<u64, 1>(5, u64::MAX - 1);
     holds_fill::<[u64; 4], 2>(10, [1, 2, 3, 4]);
     holds_fill::<[u64; 16], 1>(3, [9; 16]); // a line each
+    holds_fill::<[u64; 32], 2>(3, array::from_fn(|i| i as u64)); // two lines each
+    holds_fill::<[u8; 1024], 1>(0, array::from_fn(|i| (i / 7) as u8)); // room for one at least
 }
 
 #[test]

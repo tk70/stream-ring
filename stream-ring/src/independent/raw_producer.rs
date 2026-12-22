@@ -98,7 +98,7 @@ impl Producer {
         let byte_len = (len * size_of::<T>()) as u64;
         if ch.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(channel, byte_len);
+            self.failed::<T>(channel, byte_len);
             return false;
         }
         // SAFETY: the caller's `len`, and the room checked above. `shared` keeps the ring alive.
@@ -139,7 +139,7 @@ impl Producer {
         let ch = &mut channels[channel];
         if ch.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(channel, byte_len);
+            self.failed::<T>(channel, byte_len);
             return false;
         }
         let written = ch.writer.written();
@@ -169,7 +169,7 @@ impl Producer {
         let ch = &mut self.channels[channel];
         if ch.room_for(size_of::<T>() as u64) < size_of::<T>() as u64 {
             cold_path();
-            self.failed(channel, size_of::<T>() as u64);
+            self.failed::<T>(channel, size_of::<T>() as u64);
             return false;
         }
         // SAFETY: the caller's size, and the room checked above. `shared` keeps the ring alive.
@@ -187,12 +187,17 @@ impl Producer {
         true
     }
 
-    /// Publish earlier writes on failure. Flush this channel first if its
-    /// staged bytes alone would prevent a retry from fitting.
+    /// Publish earlier writes on failure. Simulate a consumer draining them,
+    /// and flush this channel first if a retry of `wanted` bytes still wouldn't fit.
+    ///
+    /// The consumer pops whole `T`s. If `written` ends inside one, that element's
+    /// first bytes keep their room until a flush, as the staged ones do.
     #[inline(never)]
-    pub(crate) fn failed(&mut self, channel: usize, wanted: u64) {
+    pub(crate) fn failed<T>(&mut self, channel: usize, wanted: u64) {
         let ch = &mut self.channels[channel];
-        if ch.writer.room(ch.ring.capacity(), ch.writer.written()) < wanted {
+        let written = ch.writer.written();
+        let drained = written - written % size_of::<T>() as u64;
+        if ch.writer.room(ch.ring.capacity(), drained) < wanted {
             // SAFETY: `shared` keeps the ring alive.
             let staged = unsafe {
                 ch.writer

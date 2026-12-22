@@ -73,10 +73,12 @@ impl<const K: usize> Model<K> {
     }
 
     // A push of `wanted` bytes that didn't fit releases, and flushes the channel first if even a
-    // drained ring couldn't take it beside the staged bytes.
+    // drained ring couldn't take it beside what the consumer can't pop: the staged bytes, and the
+    // element `written` ends inside, if it does.
     fn failed(&mut self, channel: usize, wanted: usize) {
         let ch = &mut self.channels[channel];
-        if ch.ring - (ch.pushed - ch.written) < wanted {
+        let drained = ch.written / Self::SIZE * Self::SIZE;
+        if ch.ring - (ch.pushed - drained) < wanted {
             ch.written = ch.pushed;
         }
         self.release_producer();
@@ -246,6 +248,32 @@ fn model_124_bytes() {
 #[test]
 fn model_128_bytes() {
     model::<32>([64, 2, 3], check_slices, Some(write_segments::<32>));
+}
+
+// Larger than a line. `write` doesn't take these.
+#[test]
+fn model_132_bytes() {
+    model::<33>([64, 1, 2], skip_slices, None);
+}
+
+#[test]
+fn model_192_bytes() {
+    model::<48>([64, 1, 3], skip_slices, None);
+}
+
+#[test]
+fn model_256_bytes() {
+    model::<64>([64, 1, 2], check_slices, None);
+}
+
+#[test]
+fn model_300_bytes() {
+    model::<75>([64, 1, 3], skip_slices, None);
+}
+
+#[test]
+fn model_512_bytes() {
+    model::<128>([64, 1, 3], check_slices, None);
 }
 
 fn model<const K: usize>(

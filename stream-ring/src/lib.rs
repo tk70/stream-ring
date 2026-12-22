@@ -40,9 +40,10 @@
 //!
 //! # Element types
 //!
-//! Use `Copy` types of 1–128 bytes without padding, such as `u32` or `[f32; 8]`.
-//! Choose a power-of-two size for in-place reads: other sizes can straddle
-//! the end of the ring.
+//! Use `Copy` types without padding, such as `u32` or `[f32; 8]`. Any nonzero size
+//! works, with an alignment of at most 128 bytes. Choose a power-of-two size for
+//! in-place reads: other sizes can straddle the end of the ring. The `write` methods,
+//! which build lines from whole elements, take power-of-two sizes of at most 128 bytes.
 
 /// Independently sized channels selected by index at run time.
 ///

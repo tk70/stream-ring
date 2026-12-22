@@ -1,7 +1,7 @@
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicU64;
 
-use crate::line::{LINE_BYTES, Line};
+use crate::line::LINE_BYTES;
 use crate::nt;
 use crate::ring::Ring;
 
@@ -44,9 +44,9 @@ impl Shared {
     }
 
     /// Touches every page and orders initialization before endpoint handoff.
-    pub(crate) fn fill(&mut self, line: &Line) {
+    pub(crate) fn fill<T: Copy>(&mut self, value: T) {
         for ring in &mut self.rings {
-            ring.fill(line);
+            ring.fill(value);
         }
         // Orders the non-temporal stores before whatever hands the ends to other threads.
         nt::fence();

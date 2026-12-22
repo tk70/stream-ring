@@ -6,14 +6,15 @@ use core::marker::PhantomData;
 use core::slice;
 use std::sync::Arc;
 
-use crate::line::{LINE_BYTES, elem_bytes, line_of};
+use crate::line::{LINE_BYTES, elem_bytes, tiles_line};
 use crate::ring::{self, RingPtr, elements};
 
 pub use crate::ring::RawChannel;
 
 /// Creates a [`Producer`] and a [`Consumer`] for independently sized channels of `T`.
 ///
-/// `T` must occupy 1–128 bytes with no padding or uninitialized bytes.
+/// `T` must have a nonzero size, an alignment of at most 128 bytes, and no
+/// padding or uninitialized bytes.
 ///
 /// ```
 /// use stream_ring::independent::StreamRing;
@@ -46,7 +47,7 @@ impl<T: Copy> StreamRing<T> {
     pub fn new_prefaulted(capacities: &[usize], fill: T) -> (Producer<T>, Consumer<T>) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let mut shared = Self::shared(capacities);
-        shared.fill(&line_of(fill));
+        shared.fill(fill);
         Self::split(shared)
     }
 
@@ -101,8 +102,9 @@ impl<T: Copy> Producer<T> {
     /// request would still be too large after a release and drain.
     #[inline]
     pub fn push(&mut self, channel: usize, value: T) -> bool {
-        if const { Self::ELEM_BYTES.is_power_of_two() } {
-            // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
+        // A `const` condition, so `T` only ever compiles to one of the two.
+        if const { tiles_line::<T>() } {
+            // SAFETY: a power of two, at most a line.
             unsafe { self.raw.push_single(channel, value) }
         } else {
             self.push_entire_slice(channel, slice::from_ref(&value))
@@ -130,7 +132,7 @@ impl<T: Copy> Producer<T> {
             let pushed = self.push_entire_slice(channel, &input[..count]);
             debug_assert!(pushed);
         } else if !input.is_empty() {
-            self.raw.failed(channel, Self::ELEM_BYTES);
+            self.raw.failed::<T>(channel, Self::ELEM_BYTES);
         }
         count
     }
@@ -140,7 +142,7 @@ impl<T: Copy> Producer<T> {
     ///
     /// Only appended elements count. If `fill` unwinds, the entire write is
     /// discarded. Publication works as for [`push_entire_slice`](Self::push_entire_slice).
-    /// Requires a power-of-two element size.
+    /// Requires a power-of-two element size, at most 128 bytes.
     ///
     /// ```
     /// use stream_ring::independent::StreamRing;
@@ -161,9 +163,13 @@ impl<T: Copy> Producer<T> {
         len: usize,
         fill: impl FnOnce(&mut Appender<'_, T>),
     ) -> bool {
-        const { assert!(Self::ELEM_BYTES.is_power_of_two()) };
-        // SAFETY: a power of two, at most a line (checked by `elem_bytes`), and the `Appender`
-        // appends `T`s, at most `len`.
+        const {
+            assert!(
+                tiles_line::<T>(),
+                "`write` takes elements of a power-of-two size, at most 128 bytes"
+            )
+        };
+        // SAFETY: a power of two, at most a line, and the `Appender` appends `T`s, at most `len`.
         unsafe {
             self.raw.write::<T>(channel, len, |channel| {
                 fill(&mut Appender {
@@ -490,7 +496,14 @@ impl<T: Copy> ReadChunk<'_, T> {
 /// consumer.read_chunk(0, 0).unwrap().as_raw();
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::independent::StreamRing::<[u8; 256]>::new(&[1]);
+/// let (mut producer, _) = stream_ring::independent::StreamRing::<[u8; 256]>::new(&[1]);
+/// producer.write(0, 0, |_| {});
+/// ```
+/// ```compile_fail,E0080
+/// #[derive(Clone, Copy)]
+/// #[repr(align(256))]
+/// struct Overaligned([u8; 256]);
+/// stream_ring::independent::StreamRing::<Overaligned>::new(&[1]);
 /// ```
 /// ```compile_fail,E0080
 /// stream_ring::independent::StreamRing::<()>::new(&[1]);

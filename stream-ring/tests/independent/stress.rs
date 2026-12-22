@@ -185,3 +185,59 @@ fn thread_odd_sized_elements_flushed() {
     }
     writer.join().unwrap();
 }
+
+// 216 bytes with no padding: fields of several sizes, in elements that straddle lines and the ring
+// end.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Packet {
+    id: u64,
+    samples: [u16; 100],
+    sum: u32,
+    kind: u32,
+}
+
+const _: () = assert!(size_of::<Packet>() == 216);
+
+impl Packet {
+    fn nth(n: u32) -> Self {
+        Self {
+            id: u64::from(n) << 32 | u64::from(!n),
+            samples: std::array::from_fn(|i| (n as usize * 31 + i) as u16),
+            sum: n.wrapping_mul(2_654_435_761),
+            kind: n % 7,
+        }
+    }
+}
+
+// A release can leave the head inside a packet. The consumer must not read it until the rest
+// arrives.
+#[test]
+fn thread_packets_larger_than_a_line() {
+    const COUNT: u32 = 100_000;
+    let (mut producer, mut consumer) = StreamRing::<Packet>::new(&[4]);
+
+    let writer = thread::spawn(move || {
+        for n in 0..COUNT {
+            while !producer.push(0, Packet::nth(n)) {
+                hint::spin_loop();
+            }
+            if n % 3 == 0 {
+                producer.release();
+            }
+        }
+        // Dropping flushes the staged rest.
+    });
+
+    for n in 0..COUNT {
+        let packet = loop {
+            match consumer.pop(0) {
+                Some(packet) => break packet,
+                None => hint::spin_loop(),
+            }
+        };
+        assert_eq!(packet, Packet::nth(n));
+        consumer.release();
+    }
+    writer.join().unwrap();
+}

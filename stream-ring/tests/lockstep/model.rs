@@ -194,6 +194,32 @@ fn model_128_bytes() {
     model_with::<32, 64, Auto>(100_000, check_slices, Some(write_segments::<32>));
 }
 
+// Larger than a line. `write` doesn't take these.
+#[test]
+fn model_132_bytes() {
+    model::<33, 64>(skip_slices);
+}
+
+#[test]
+fn model_192_bytes() {
+    model::<48, 64>(skip_slices);
+}
+
+#[test]
+fn model_256_bytes() {
+    model::<64, 64>(check_slices);
+}
+
+#[test]
+fn model_300_bytes() {
+    model::<75, 64>(skip_slices);
+}
+
+#[test]
+fn model_512_bytes() {
+    model::<128, 64>(check_slices);
+}
+
 #[test]
 fn model_4_bytes_one_line_ring() {
     model_with::<1, 1, Auto>(100_000, check_slices, Some(write_segments::<1>));
@@ -217,6 +243,16 @@ fn model_124_bytes_two_line_ring() {
 #[test]
 fn model_128_bytes_one_line_ring() {
     model_with::<32, 1, Auto>(100_000, check_slices, Some(write_segments::<32>));
+}
+
+#[test]
+fn model_192_bytes_one_element_ring() {
+    model::<48, 1>(skip_slices);
+}
+
+#[test]
+fn model_256_bytes_one_element_ring() {
+    model::<64, 1>(check_slices);
 }
 
 fn model<const K: usize, const CAPACITY: usize>(

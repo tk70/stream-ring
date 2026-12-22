@@ -13,11 +13,21 @@ impl Line {
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-/// Checks at compile time that one element occupies 1–128 bytes.
+/// The size of one element. Checks at compile time that it isn't zero, and that rings and staging
+/// lines, aligned to `LINE_BYTES`, are aligned for `T`.
 pub(crate) const fn elem_bytes<T>() -> u64 {
-    let size = size_of::<T>() as u64;
-    assert!(size > 0 && size <= LINE_BYTES);
-    size
+    assert!(size_of::<T>() > 0, "elements must take space");
+    assert!(
+        align_of::<T>() as u64 <= LINE_BYTES,
+        "elements must be aligned to 128 bytes or less"
+    );
+    size_of::<T>() as u64
+}
+
+/// Whether whole elements of `T` tile a line, so none crosses into the next: a power-of-two size,
+/// at most `LINE_BYTES`. Evaluate in a `const` block to pick a path at compile time.
+pub(crate) const fn tiles_line<T>() -> bool {
+    size_of::<T>().is_power_of_two() && size_of::<T>() as u64 <= LINE_BYTES
 }
 
 /// Repeats `fill` to initialize one line. The caller checks that `T` tiles the line.

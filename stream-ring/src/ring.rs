@@ -3,7 +3,7 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::slice;
 
-use crate::line::{LINE_BYTES, Line};
+use crate::line::{LINE_BYTES, Line, line_of, tiles_line};
 use crate::nt;
 
 /// One channel's bytes: a power-of-two number of lines, at least one. Positions in the stream map
@@ -34,12 +34,24 @@ impl Ring {
         }
     }
 
-    /// Writes `line` over every line with non-temporal stores. The caller fences.
-    pub(crate) fn fill(&mut self, line: &Line) {
-        for dst in self.lines.iter_mut() {
-            // SAFETY: both are whole `Line`s, so aligned to `LINE_BYTES`, and `&mut self` rules
-            // out any other access to `dst`.
-            unsafe { nt::store_line(dst.get_mut().0.as_mut_ptr().cast(), line.0.as_ptr().cast()) };
+    /// Writes `value` to every slot with non-temporal stores. Only for power-of-two `T`. The
+    /// caller fences.
+    pub(crate) fn fill<T: Copy>(&mut self, value: T) {
+        const { assert!(size_of::<T>().is_power_of_two()) };
+        // What repeats along the ring: a line of elements, or one element of several lines.
+        let line;
+        let (pattern, pattern_lines) = if const { tiles_line::<T>() } {
+            line = line_of(value);
+            (line.0.as_ptr().cast::<u8>(), 1)
+        } else {
+            let lines = size_of::<T>() / LINE_BYTES as usize;
+            ((&raw const value).cast::<u8>(), lines)
+        };
+        for (i, dst) in self.lines.iter_mut().enumerate() {
+            let src = pattern.wrapping_add(i % pattern_lines * LINE_BYTES as usize);
+            // SAFETY: a whole line of the pattern, initialized since `T` has no padding. `dst` is
+            // a `Line`, so aligned to `LINE_BYTES`, and `&mut self` rules out other access to it.
+            unsafe { nt::store_line(dst.get_mut().0.as_mut_ptr().cast(), src) };
         }
     }
 }

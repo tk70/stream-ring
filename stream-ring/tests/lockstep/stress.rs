@@ -224,3 +224,56 @@ fn thread_writes<const BEFORE: bool>() {
     }
     writer.join().unwrap();
 }
+
+// 216 bytes with no padding: fields of several sizes, in elements that straddle lines and the ring
+// end.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Packet {
+    id: u64,
+    samples: [u16; 100],
+    sum: u32,
+    kind: u32,
+}
+
+const _: () = assert!(size_of::<Packet>() == 216);
+
+impl Packet {
+    fn nth(n: u32) -> Self {
+        Self {
+            id: u64::from(n) << 32 | u64::from(!n),
+            samples: std::array::from_fn(|i| (n as usize * 31 + i) as u16),
+            sum: n.wrapping_mul(2_654_435_761),
+            kind: n % 7,
+        }
+    }
+}
+
+#[test]
+fn thread_packets_larger_than_a_line() {
+    const COUNT: u32 = 100_000;
+    let (mut producer, mut consumer) = StreamRing::<Packet, 2>::new(4);
+
+    let writer = thread::spawn(move || {
+        for n in 0..COUNT {
+            while !producer.push([Packet::nth(n), Packet::nth(!n)]) {
+                hint::spin_loop();
+            }
+            if n % 3 == 0 {
+                producer.release();
+            }
+        }
+        // Dropping flushes the staged rest.
+    });
+
+    for n in 0..COUNT {
+        let packets = loop {
+            match consumer.pop() {
+                Some(packets) => break packets,
+                None => hint::spin_loop(),
+            }
+        };
+        assert_eq!(packets, [Packet::nth(n), Packet::nth(!n)]);
+    }
+    writer.join().unwrap();
+}

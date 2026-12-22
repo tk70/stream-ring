@@ -1,4 +1,4 @@
-use std::{hint, thread};
+use std::{array, hint, thread};
 
 use stream_ring::lockstep::StreamRing;
 
@@ -25,6 +25,40 @@ fn line_sized_elements() {
     let (first, second) = chunk.as_slices(0);
     assert_eq!(first, [[3; 16], [4; 16]]);
     assert_eq!(second, [[5; 16], [6; 16]]);
+}
+
+// Any power-of-two size sits at multiples of itself, so its chunks are read in place.
+#[test]
+fn elements_larger_than_a_line() {
+    let (mut producer, mut consumer) = StreamRing::<[u64; 32], 2>::new(4);
+    assert_eq!(producer.capacity(), 4);
+    let pair = |i: u64| [[i; 32], [10 * i; 32]];
+
+    // Whole lines each, so nothing is ever staged: a release publishes every push.
+    assert!(producer.push(pair(1)));
+    assert_eq!(consumer.slots(), 0);
+    producer.release();
+    assert_eq!(consumer.slots(), 1);
+    for i in 2..=4 {
+        assert!(producer.push(pair(i)));
+    }
+    assert!(!producer.push(pair(5)));
+    assert_eq!(consumer.pop(), Some(pair(1)));
+    assert_eq!(consumer.pop(), Some(pair(2)));
+    assert!(producer.push(pair(5)));
+    producer.release();
+
+    let chunk = consumer.read_chunk(3).unwrap();
+    let (first, second) = chunk.as_slices(1);
+    assert_eq!(first, [[30; 32], [40; 32]]);
+    assert_eq!(second, [[50; 32]]);
+}
+
+// A ring takes one element at least, however large.
+#[test]
+fn smallest_ring_holds_an_element() {
+    assert_eq!(StreamRing::<[u8; 300], 1>::new(0).0.capacity(), 1);
+    assert_eq!(StreamRing::<[u8; 512], 1>::new(0).0.capacity(), 1);
 }
 
 #[test]
@@ -372,4 +406,63 @@ fn empty_slices() {
     assert!(consumer.pop_entire_slice(&mut [&mut [], &mut []]));
     assert_eq!(consumer.pop_partial_slice(&mut [&mut [], &mut []]), 0);
     assert_eq!((producer.slots(), consumer.slots()), (32, 0));
+}
+
+// Element `i` of a stream whose bytes depend on their place in it, so one lost, repeated or moved
+// shows.
+fn nth_bytes<const K: usize>(i: usize) -> [u8; K] {
+    array::from_fn(|byte| ((i * K + byte) % 251) as u8)
+}
+
+// Odd sizes in bytes: elements start at any offset in a line, span several, and straddle the ring
+// end anywhere. The second channel runs a few elements ahead of the first.
+#[test]
+fn irregular_elements_larger_than_a_line() {
+    fn check<const K: usize>(capacity: usize) {
+        let (mut producer, mut consumer) = StreamRing::<[u8; K], 2>::new(capacity);
+        let capacity = producer.capacity();
+        let mut output = [vec![[0; K]; capacity], vec![[0; K]; capacity]];
+        let (mut sent, mut received) = (0, 0);
+        for round in 0..1000 {
+            let len = 1 + round % capacity;
+            let input: [Vec<[u8; K]>; 2] =
+                [0, 7].map(|ahead| (sent..sent + len).map(|i| nth_bytes(i + ahead)).collect());
+            let mut push = || match len {
+                1 => producer.push([input[0][0], input[1][0]]),
+                _ => producer.push_entire_slice(&[&input[0], &input[1]]),
+            };
+            if !push() {
+                let [a, b] = &mut output;
+                let n = consumer.pop_partial_slice(&mut [a, b]);
+                for (a, b) in a[..n].iter().zip(&b[..n]) {
+                    assert_eq!([*a, *b], [nth_bytes(received), nth_bytes(received + 7)]);
+                    received += 1;
+                }
+                assert!(push(), "{K} bytes, {len} after {sent}, {received} popped");
+            }
+            sent += len;
+            match round % 11 {
+                0 => producer.flush(),
+                3 | 6 => producer.release(),
+                _ => {}
+            }
+            if round % 4 == 0
+                && let Some(value) = consumer.pop()
+            {
+                assert_eq!(value, [nth_bytes(received), nth_bytes(received + 7)]);
+                received += 1;
+            }
+        }
+        drop(producer);
+        while let Some(value) = consumer.pop() {
+            assert_eq!(value, [nth_bytes(received), nth_bytes(received + 7)]);
+            received += 1;
+        }
+        assert_eq!(received, sent);
+    }
+    check::<129>(1);
+    check::<131>(3);
+    check::<257>(1);
+    check::<333>(5);
+    check::<1021>(2);
 }
