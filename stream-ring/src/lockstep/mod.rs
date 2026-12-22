@@ -100,8 +100,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// to publish complete writes or [`flush`](Self::flush) to include staged data.
     ///
     /// A push or write that fails for lack of space publishes earlier data
-    /// so the consumer can make room. It flushes if the request would still
-    /// be too large after a release and drain.
+    /// so the consumer can make room.
     #[inline]
     pub fn push(&mut self, value: [T; N]) -> bool {
         // A `const` condition, so `T` only ever compiles to one of the two.
@@ -114,8 +113,8 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     }
 
     /// Appends one slice per channel, or returns `false` and appends nothing.
-    /// The entire batch becomes visible together. See [`push`](Self::push)
-    /// for publication and full-ring behavior.
+    /// The data does not become automatically visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication details and full-ring behavior.
     ///
     /// # Panics
     /// Panics if the slices have different lengths.
@@ -126,8 +125,8 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     }
 
     /// Appends the longest prefix that fits, taking the same number of values
-    /// from each slice. Returns that number per channel. The accepted prefix
-    /// is one batch for [`release`](Self::release).
+    /// The data does not become automatically visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication details.
     ///
     /// # Panics
     /// Panics if the slices have different lengths.
@@ -142,11 +141,13 @@ impl<T: Copy, const N: usize> Producer<T, N> {
         }
     }
 
-    /// Generates up to `len` elements directly into the ring, without a
-    /// temporary buffer. Returns `false` without calling `fill` if `len` won't fit.
+    /// Generates up to `len` elements directly into the ring.
+    /// Partial lines are still staged as in [`push`](Self::push).
+    /// Returns `false` without calling `fill` if `len` won't fit.
     ///
     /// All segments appended by `fill` form one batch for [`release`](Self::release).
-    /// Unused space remains free. If `fill` unwinds, the entire write is discarded.
+    /// Unused space remains free. If `fill` unwinds, only elements appended
+    /// by this call are discarded.
     /// Requires a power-of-two size for `T`, at most 128 bytes.
     ///
     /// ```

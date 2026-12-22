@@ -137,11 +137,12 @@ impl<T: Copy> Producer<T> {
         count
     }
 
-    /// Generates up to `len` elements directly into `channel`, without a
-    /// temporary buffer. Returns `false` without calling `fill` if `len` won't fit.
+    /// Generates up to `len` elements for `channel` without requiring the caller
+    /// to buffer the batch. The producer still stages partial lines as it does
+    /// for [`push`](Self::push). Returns `false` without calling `fill` if `len` won't fit.
     ///
-    /// Only appended elements count. If `fill` unwinds, the entire write is
-    /// discarded. Publication works as for [`push_entire_slice`](Self::push_entire_slice).
+    /// Unused space remains free. If `fill` unwinds, only elements appended by
+    /// this call are discarded. Publication works as for [`push_entire_slice`](Self::push_entire_slice).
     /// Requires a power-of-two element size, at most 128 bytes.
     ///
     /// ```
