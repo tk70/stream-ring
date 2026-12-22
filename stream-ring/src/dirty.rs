@@ -7,8 +7,7 @@ const BITS_PER_LINE: usize = WORDS_PER_LINE * u64::BITS as usize;
 #[repr(C, align(128))]
 struct BitLine([u64; WORDS_PER_LINE]);
 
-/// The channels with something to publish: one bit each, set as they change, cleared as they are
-/// published, so publishing visits only those.
+/// One bit per channel whose local cursor has advanced since publication.
 pub(crate) struct Dirty {
     lines: Box<[BitLine]>,
     words: usize, // that hold a channel's bit, from the start of `lines`
@@ -24,7 +23,7 @@ impl Dirty {
         }
     }
 
-    /// Unchecked: on every push and pop, whose caller already checked `channel`.
+    /// Marks a channel for publication without repeating the caller's bounds check.
     ///
     /// # Safety
     /// `channel` is below the channel count the set was made for.

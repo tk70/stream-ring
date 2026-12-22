@@ -43,8 +43,7 @@ impl Shared {
         CursorPtr::new(&self.tails[channel / CURSORS_PER_LINE].0[channel % CURSORS_PER_LINE])
     }
 
-    /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault
-    /// the pages in, and leave the rings out of the cache.
+    /// Touches every page and orders initialization before endpoint handoff.
     pub(crate) fn fill(&mut self, line: &Line) {
         for ring in &mut self.rings {
             ring.fill(line);
@@ -59,8 +58,8 @@ impl Shared {
 // the same bytes.
 unsafe impl Sync for Shared {}
 
-/// A cursor in [`Shared`], for an end to keep next to its own state, so its hot paths never reach
-/// through the `Arc`. Valid while the end holding it keeps the `Shared` alive.
+/// Cached cursor address. The endpoint's `Arc` keeps the allocation alive
+/// without requiring a lookup through [`Shared`] on each access.
 #[derive(Clone, Copy)]
 pub(crate) struct CursorPtr(NonNull<AtomicU64>);
 

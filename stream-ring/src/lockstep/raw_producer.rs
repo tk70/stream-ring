@@ -9,13 +9,10 @@ use crate::nt;
 use crate::ring::RingPtr;
 use crate::writer::{Mark, Writer};
 
-// First what every push reads, then the staging lines, which start on a line of their own.
-//
-// Positions in bytes. Every push, and every write, ends on a boundary, and `release` publishes up
-// to the last boundary the rings hold, so the consumer only ever sees whole pushes. `written`, the
-// end of the bytes in the rings, moves only when a push emits a line or finishes one `flush` left
-// partly visible: so when it moves, it lands inside the push that moved it, and the last boundary
-// at or below it is that push's end, if it lands there, else the push's start.
+/// Tracks three byte positions per stream: `published <= publishable <= written`.
+/// `publishable` is the latest complete batch boundary in the rings. No
+/// boundary list is needed: when `written` advances, it lands either inside
+/// the current batch or exactly at its end. See [`Self::moved`].
 #[repr(C)]
 pub(crate) struct Producer<const N: usize> {
     writer: Writer, // `written` runs ahead of `publishable`, which runs ahead of `published`
@@ -65,8 +62,7 @@ impl<const N: usize> Producer<N> {
         true
     }
 
-    /// Optimized version for single element push, that is of power-of-2 size.
-    /// Such element never crosses line boundary allowing for simpler implementation.
+    /// Fast path for one element that cannot straddle a line.
     ///
     /// # SAFETY
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`.
@@ -90,10 +86,8 @@ impl<const N: usize> Producer<N> {
         true
     }
 
-    /// Reserves `len` elements of `T` and hands them to `fill`, which appends them through
-    /// [`append`](Self::append). Returns false, calling nothing, when they don't fit. Ends on a
-    /// boundary, wherever `fill` stopped. If `fill` panics, the write is undone: the stream ends
-    /// where it started.
+    /// Reserves `len` elements before calling `fill`. Treats all appends as
+    /// one batch and rolls them back together on unwind.
     ///
     /// # SAFETY
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`. `fill` appends at most `len`
@@ -127,15 +121,15 @@ impl<const N: usize> Producer<N> {
     /// Appends `n` elements, element `i` from `f(i)`.
     ///
     /// # SAFETY
-    /// Inside [`write`](Self::write)'s `fill`, with `T` of its, and `n` at most what it has left.
+    /// Call only inside [`write`](Self::write) with the reserved type and
+    /// at most the remaining element count.
     #[inline(always)]
     pub(crate) unsafe fn append<T: Copy>(&mut self, n: usize, f: impl FnMut(usize) -> [T; N]) {
         // SAFETY: the caller's. `shared` keeps the rings alive.
         unsafe { self.writer.append(&mut self.staging, &self.rings, n, f) }
     }
 
-    /// Publishes up to the last boundary the rings hold: every push before it, whole. Costs a
-    /// fence and a store only when there is something new.
+    /// Publishes complete batches. Skip both fence and store if none are new.
     #[inline]
     pub(crate) fn release(&mut self) {
         let publishable = self.publishable;
@@ -144,7 +138,7 @@ impl<const N: usize> Producer<N> {
         }
     }
 
-    // After a push that started at `start` moved `written`. The module comment says why.
+    // A staged suffix excludes the entire current batch from publication.
     #[inline]
     fn moved(&mut self, start: u64) {
         let written = self.writer.written();
@@ -156,10 +150,8 @@ impl<const N: usize> Producer<N> {
         };
     }
 
-    /// After a push of `wanted` bytes didn't fit: releases, and flushes the staged bytes too if the
-    /// push couldn't fit even once the consumer drains all it could be given. A push that fits
-    /// only without them would otherwise fail until the user flushes. Flushing every failure would
-    /// leave a full ring publishing element by element.
+    /// Simulate a consumer draining through `publishable`. Flush only if
+    /// that would still leave too little room to retry `wanted` bytes.
     #[inline(never)]
     fn failed(&mut self, wanted: u64) {
         if self.writer.room(self.capacity(), self.publishable) < wanted {
@@ -193,8 +185,7 @@ impl<const N: usize> Producer<N> {
         self.writer.written() + self.writer.staged()
     }
 
-    /// Bytes that can be pushed, at least `wanted` if it can. Loads the tail only when the cached
-    /// one leaves less than `wanted`.
+    /// Lower bound on free bytes. Refresh the tail only if `wanted` might not fit.
     #[inline]
     fn room_for(&mut self, wanted: u64) -> u64 {
         let room = self.writer.room(self.capacity(), self.tail);

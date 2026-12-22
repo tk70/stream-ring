@@ -1,7 +1,8 @@
-//! Non-temporal and cache-control primitives: the ones stream-ring streams with, and a few more to
-//! build other ways to stream from.
+//! Low-level streaming stores, loads and cache controls.
 //!
-//! Each has an x86_64 and an aarch64 version, and a plain one for other targets and Miri:
+//! The ring endpoints handle alignment and ordering. When using these
+//! primitives directly, call [`fence`] before publishing streaming stores.
+//! Cache effects depend on the processor and memory type. Miri uses the fallback.
 //!
 //! | | x86_64 | aarch64 | elsewhere |
 //! |---|---|---|---|
@@ -14,23 +15,19 @@
 //! | [`prefetch_nt`] | `PREFETCHNTA` | `PRFM PLDL1STRM` | nothing |
 //! | [`flush_line`] | `CLFLUSHOPT` | `DC CIVAC` | nothing |
 //! | [`can_flush`] | if the CPU has `CLFLUSHOPT` | always | never |
-//!
-//! The copies store to their destination with plain stores, so what they copy stays cached.
 
-/// Bytes [`store_line`] writes, and the alignment its destination needs: two 64-byte cache lines,
-/// or one of Apple's 128-byte lines.
+/// Transfer size and required destination alignment for [`store_line`], in bytes.
 pub const LINE_BYTES: usize = 128;
 
-/// Bytes [`copy_line`] and [`load_line_nt`] copy, and the alignment their source needs: a cache
-/// line on x86_64 and most aarch64 cores. Apple's cores have 128-byte lines, so there a
-/// [`flush_line`] every `CACHE_LINE_BYTES` evicts each line twice.
+/// Transfer size and required source alignment for [`copy_line`] and [`load_line_nt`].
+/// This fixed 64-byte stride can be smaller than a hardware cache line.
 pub const CACHE_LINE_BYTES: usize = 64;
 
 // The x86_64 and aarch64 versions move exactly these.
 const _: () = assert!(LINE_BYTES == 128 && CACHE_LINE_BYTES == 64);
 
-/// Writes the [`LINE_BYTES`] at `src` to `dst` with non-temporal stores, which go to memory
-/// without filling the caches.
+/// Copies 128 bytes from `src` to `dst` with non-temporal stores where supported.
+/// Use [`fence`] before publishing the result to another thread.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`LINE_BYTES`] bytes, `dst` is aligned to
@@ -41,17 +38,14 @@ pub unsafe fn store_line(dst: *mut u8, src: *const u8) {
     unsafe { imp::store_line(dst, src) }
 }
 
-/// Bytes [`store_32`] writes, and the alignment its destination needs.
+/// Transfer size and required destination alignment for [`store_32`], in bytes.
 pub const STORE_32_BYTES: usize = 32;
 
-/// Writes the [`STORE_32_BYTES`] at `src` to `dst` with non-temporal stores: a piece of a line,
-/// for copies whose runs don't start or end on line boundaries.
+/// Copies 32 bytes from `src` to `dst` with non-temporal stores where supported.
+/// Use [`fence`] before publishing the result to another thread.
 ///
-/// The stores go to memory whole only for lines written whole, and soon: a run of `store_32`s to
-/// consecutive addresses, with nothing else stored in between, writes whole every line it covers
-/// but the first and last. Interleaving runs to several places, or leaving a line part written,
-/// can cost a partial write to memory, or a read of the line, which is what non-temporal stores
-/// are there to avoid.
+/// Write consecutive blocks together so the CPU can combine them into full
+/// cache lines. Partial lines can incur extra memory traffic.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`STORE_32_BYTES`] bytes, `dst` is aligned to
@@ -62,9 +56,8 @@ pub unsafe fn store_32(dst: *mut u8, src: *const u8) {
     unsafe { imp::store_32(dst, src) }
 }
 
-/// [`store_line`] for a line the caller has just put together, in a local the compiler can keep in
-/// registers: the stores take their values from Rust loads it can forward, rather than from loads
-/// in the asm, which force the line through memory. The same stores as [`store_line`].
+/// Like [`store_line`], but exposes the source loads to the compiler so it
+/// can forward a freshly generated line from registers on AArch64.
 ///
 /// # Safety
 /// As [`store_line`]. Element types without padding, as the rings require, leave no byte of a
@@ -74,22 +67,21 @@ pub(crate) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
     unsafe { imp::store_line_value(dst, src) }
 }
 
-/// Orders the non-temporal stores before it before the stores after it: call it between
-/// [`store_line`]s or [`store_32`]s and the Release store that publishes them. x86_64's
-/// non-temporal stores are weakly ordered, so a Release store alone doesn't order them.
+/// Orders earlier non-temporal stores before subsequent stores.
+///
+/// Call once per batch, before the release store that publishes it. A release
+/// store alone does not order x86-64 streaming stores.
 #[inline(always)]
 pub fn fence() {
     imp::fence();
 }
 
-/// Copies `len` bytes from `src` to `dst` the way stream-ring's consumer reads the ring, keeping
-/// what it reads out of the caches as far as the target allows.
+/// Copies `len` bytes using the default consumer strategy. Neither pointer
+/// needs special alignment.
 ///
-/// On x86_64, memcpy, and with `CLFLUSHOPT` (see [`can_flush`]) each line the copy reads to its
-/// end is evicted once the copy is done. A line the copy ends inside stays, for the copy that
-/// reads the rest of it. On aarch64, plain loads, each [`CACHE_LINE_BYTES`] line of `src`, aligned
-/// or not, right after a `PRFM PLDL1STRM` of it, which hints the line is read once. No hint
-/// reaches past the bytes copied.
+/// On x86-64 with `CLFLUSHOPT`, evicts each 64-byte source line whose last
+/// byte was copied. On AArch64, issues a streaming prefetch before reading
+/// each 64-byte source line. Otherwise uses a plain copy.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of `len` bytes, and they don't overlap.
@@ -98,7 +90,7 @@ pub unsafe fn load_bytes(dst: *mut u8, src: *const u8, len: usize) {
     unsafe { imp::load_bytes(dst, src, len) }
 }
 
-/// Copies the [`CACHE_LINE_BYTES`] at `src` to `dst` with plain loads and stores.
+/// Copies 64 bytes with ordinary loads and stores.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`CACHE_LINE_BYTES`] bytes, `src` is aligned
@@ -109,12 +101,12 @@ pub unsafe fn copy_line(dst: *mut u8, src: *const u8) {
     unsafe { imp::copy_line(dst, src) }
 }
 
-/// Copies the [`CACHE_LINE_BYTES`] at `src` to `dst` with non-temporal loads and plain stores.
+/// Copies 64 bytes with non-temporal loads where supported and ordinary stores.
 ///
-/// x86_64's `MOVNTDQA` needs SSE4.1 enabled in the build, else the loads are plain, and on
-/// ordinary write-back memory it loads as a plain load does: it differs only on write-combining
-/// memory. aarch64's `LDNP` drops the ordering an address dependency gives: an Acquire load must
-/// order these reads after the store that published `src`.
+/// On x86-64, `MOVNTDQA` requires a build with SSE4.1 and only provides
+/// streaming behavior on write-combining memory. On AArch64, `LDNP` does
+/// not preserve address-dependency ordering. Use an acquire load before
+/// reading data published by another thread.
 ///
 /// # Safety
 /// `src` is valid for reads and `dst` for writes of [`CACHE_LINE_BYTES`] bytes, `src` is aligned
@@ -125,28 +117,27 @@ pub unsafe fn load_line_nt(dst: *mut u8, src: *const u8) {
     unsafe { imp::load_line_nt(dst, src) }
 }
 
-/// Hints that the line holding `p` will be read soon and not again, so the CPU can fetch it with
-/// little pollution of the caches. Only a hint: `p` may be any address, since a prefetch never
-/// faults.
+/// Hints that the cache line containing `p` will be read once, soon.
+/// The processor may ignore the hint.
 #[inline(always)]
 pub fn prefetch_nt(p: *const u8) {
     imp::prefetch_nt(p);
 }
 
-/// Evicts the cache line holding `p` from every cache level, writing it back first if it's dirty:
-/// no data is lost.
+/// Requests writeback and eviction of the hardware cache line containing `p`.
+/// This affects the whole line, even when `p` points into its middle.
 ///
 /// # Safety
-/// [`can_flush`] returned true, and `p` is on a page mapped readable: any address in the same
-/// 64-byte line as a byte of a live allocation is.
+/// [`can_flush`] must return `true` and `p` must lie on a readable mapped page.
 #[inline(always)]
 pub unsafe fn flush_line(p: *const u8) {
     unsafe { imp::flush_line(p) }
 }
 
-/// Whether [`flush_line`] can run here: on x86_64 if the CPU has `CLFLUSHOPT`, which Intel's
-/// cores have since Skylake and AMD's since Zen, checked on the first call; always on aarch64,
-/// where Linux and macOS let user code run `DC CIVAC`; never elsewhere.
+/// Returns whether this implementation supports [`flush_line`].
+///
+/// Checks `CLFLUSHOPT` once at runtime on x86-64. Assumes user-mode
+/// `DC CIVAC` on AArch64. Returns `false` on other targets and under Miri.
 #[inline]
 pub fn can_flush() -> bool {
     imp::can_flush()

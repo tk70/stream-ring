@@ -8,9 +8,8 @@ use super::shared::Shared;
 use crate::abandoned;
 use crate::ring::RingPtr;
 
-// Positions in bytes. The consumer keeps both cursors: its own tail, which it only ever stores to
-// the shared one, and the producer's head as last loaded, which it loads again only when that
-// gives less than it wants.
+// The consumer owns the tail. Its cached head is a lower bound on the
+// producer's published position. Both count bytes per channel.
 pub(crate) struct Consumer<const N: usize, C: ConsumerPolicy> {
     head: u64, // the producer's, as last loaded with Acquire: the bytes before it are readable
     tail: u64, // stream position of the oldest byte, as last stored
@@ -36,9 +35,8 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
         self.head - self.tail
     }
 
-    /// Bytes published and not yet released, at least `wanted` if there are. Loads the head only
-    /// when the cached one gives less than `wanted`. The Acquire load that made them visible
-    /// orders reads of them.
+    /// Refreshes the head only when the cached range is shorter than `wanted`.
+    /// The acquire load that supplied the head orders reads of the range.
     #[inline]
     pub(crate) fn available(&mut self, wanted: u64) -> u64 {
         if self.head - self.tail < wanted {
@@ -67,9 +65,8 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
         abandoned::by_producer(&self.shared)
     }
 
-    /// Copies the elements from the [`tail`](Self::tail) of `channel` into `out` with the
-    /// policy's `copy`: a run on each side of the ring's end, the second only if they wrap.
-    /// Release them with [`release`](Self::release).
+    /// Copies from the tail using one policy call per contiguous range.
+    /// The caller releases all channels together after the last copy.
     ///
     /// # Safety
     /// The bytes are published: `out` takes at most [`available`](Self::available) bytes.
@@ -88,9 +85,8 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
         }
     }
 
-    /// Releases `len` bytes from the [`tail`](Self::tail), copied out with [`copy`](Self::copy),
-    /// which already did to them what the policy does. Releasing none stores nothing: the
-    /// producer's next load of the tail would miss on its line for no room.
+    /// Publishes the new tail after policy processing. Skip zero-length
+    /// advances to avoid invalidating the producer's cached tail line.
     #[inline]
     pub(crate) fn release(&mut self, len: u64) {
         debug_assert!(len <= self.head - self.tail);
@@ -102,9 +98,8 @@ impl<const N: usize, C: ConsumerPolicy> Consumer<N, C> {
         self.shared.tail.0.store(self.tail, Ordering::Release);
     }
 
-    /// Releases `len` bytes read some other way than with [`copy`](Self::copy), after the
-    /// policy's `before_release` of them on each ring: before, while the producer can't write
-    /// them yet.
+    /// Runs `before_release` for single pops and chunk commits while the
+    /// consumer still owns the bytes, then publishes the new tail.
     pub(crate) fn release_read(&mut self, len: u64) {
         for ring in &self.rings {
             for (src, run) in ring.runs(self.tail, len) {

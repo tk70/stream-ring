@@ -4,8 +4,7 @@ use crate::line::{CachePadded, Line};
 use crate::nt;
 use crate::ring::{Ring, RingPtr};
 
-// Positions are in bytes. `head` can end inside an element, and the consumer reads only the
-// whole elements before it.
+// Both cursors count bytes per channel. The producer publishes only batch boundaries.
 pub(crate) struct Shared<const N: usize> {
     pub(crate) rings: [Ring; N], // all of one length
     pub(crate) head: CachePadded<AtomicU64>,
@@ -22,13 +21,12 @@ impl<const N: usize> Shared<N> {
         }
     }
 
-    /// Where the rings are, for an end to keep.
+    /// Returns one base pointer and wrap mask per channel.
     pub(crate) fn ring_ptrs(&self) -> [RingPtr; N] {
         self.rings.each_ref().map(Ring::ptr)
     }
 
-    /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault
-    /// the pages in, and leave the rings out of the cache.
+    /// Touches every page and orders initialization before endpoint handoff.
     pub(crate) fn fill(&mut self, line: &Line) {
         for ring in &mut self.rings {
             ring.fill(line);

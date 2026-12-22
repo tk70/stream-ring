@@ -13,14 +13,14 @@ impl Line {
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-/// Bytes of an element of `T`, checked at compile time: more than none, at most a line.
+/// Checks at compile time that one element occupies 1–128 bytes.
 pub(crate) const fn elem_bytes<T>() -> u64 {
     let size = size_of::<T>() as u64;
     assert!(size > 0 && size <= LINE_BYTES);
     size
 }
 
-/// A line of `fill`s, back to back. Only for power-of-two `T` at most a line, which tile it.
+/// Repeats `fill` to initialize one line. The caller checks that `T` tiles the line.
 pub(crate) fn line_of<T: Copy>(fill: T) -> Line {
     let mut line = Line::UNINIT;
     let slots = line.0.as_mut_ptr().cast::<T>();

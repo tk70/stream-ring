@@ -13,8 +13,7 @@ pub(crate) struct Consumer {
     shared: Arc<Shared>, // keeps the rings and cursors alive
 }
 
-// One channel's consumer side: plain fields only the consumer touches, packed. The cursors both
-// ends touch are in `Shared`, each on a line of its own.
+// Consumer-local state. Shared heads and tails live in separate packed arrays.
 struct Channel {
     head: u64, // the producer's head as last loaded, with Acquire: the bytes before it are readable
     tail: u64, // end of the bytes read; the producer can't reuse them until `release`
@@ -23,7 +22,7 @@ struct Channel {
     tail_cursor: CursorPtr,
 }
 
-/// What a channel holds to read.
+/// Snapshot of a channel's readable byte range.
 pub(crate) struct View {
     pub(crate) ring: RingPtr, // valid while the consumer lives
     pub(crate) tail: u64,     // stream position of the oldest unread byte
@@ -56,9 +55,8 @@ impl Consumer {
         ch.head - ch.tail
     }
 
-    /// What `channel` holds to read, at least `wanted` bytes if it holds them. Loads its head only
-    /// when the cached one gives less than `wanted`. The Acquire load that made `available`
-    /// visible orders reads of it.
+    /// Refreshes the head only when the cached range is shorter than `wanted`.
+    /// The acquire load that supplied the head orders reads of the range.
     #[inline]
     pub(crate) fn view(&mut self, channel: usize, wanted: u64) -> View {
         let ch = &mut self.channels[channel];
@@ -74,9 +72,8 @@ impl Consumer {
         }
     }
 
-    /// Marks `len` more bytes of `channel` read. The producer sees them free after `release`.
-    /// None read stores nothing: the producer's next load of the tail would miss on its line for
-    /// no room.
+    /// Advances the local tail. Skip empty reads to avoid invalidating the
+    /// producer's cached tail line at the next release.
     #[inline]
     pub(crate) fn advance(&mut self, channel: usize, len: u64) {
         let ch = &mut self.channels[channel];
@@ -89,7 +86,7 @@ impl Consumer {
         unsafe { self.dirty.set(channel) };
     }
 
-    /// Gives the producer back what the channels read.
+    /// Publishes only tails that advanced since the last release.
     pub(crate) fn release(&mut self) {
         let channels = &self.channels;
         self.dirty.drain(|channel| {

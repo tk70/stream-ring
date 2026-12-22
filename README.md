@@ -4,6 +4,16 @@ Work in progress.
 
 A portable single-producer single-consumer (SPSC) ring buffer for passing data between threads, built for ultra-low latency and high throughput use cases.
 
+```rust
+use stream_ring::lockstep::StreamRing;
+
+let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(1024);
+assert!(producer.push_entire_slice(&[&[1, 2], &[10, 20]]));
+producer.flush();
+assert_eq!(consumer.pop(), Some([1, 10]));
+assert_eq!(consumer.pop(), Some([2, 20]));
+```
+
 ### Why another SPSC ring?
 
 There are many SPSC ring libraries. What sets stream-ring apart is how it reads and writes the ring: with non-temporal loads and stores.

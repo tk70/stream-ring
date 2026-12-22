@@ -5,12 +5,12 @@ use crate::line::{LINE_BYTES, Line};
 use crate::nt;
 use crate::ring::RingPtr;
 
-/// The producer side of `N` rings that advance together: the bytes written to them, and the bytes
-/// staged, one line for each ring, until the line is full. Full lines go to the rings with
-/// non-temporal stores.
+/// Tracks byte positions for channels that advance together. An independent
+/// channel uses its own `Writer` with `N = 1`.
 ///
-/// The caller keeps the staging lines and the rings where its cache lines want them, and passes
-/// them in. It checks room, and decides what of `written` the consumer gets to see, and when.
+/// `written` ends the data in the rings. `written + staged` ends the data
+/// accepted from the caller. Only one partial line per channel can be staged.
+/// The caller owns the buffers, checks capacity and chooses what to publish.
 pub(crate) struct Writer {
     staged: u64,  // nonzero only while `written` is a multiple of LINE_BYTES
     written: u64, // end of the bytes in the rings
@@ -37,13 +37,13 @@ impl Writer {
         self.staged
     }
 
-    /// End of the bytes in the rings: what the consumer may be given.
+    /// Exclusive upper bound for publication, in bytes per channel.
     #[inline]
     pub(crate) fn written(&self) -> u64 {
         self.written
     }
 
-    /// Where the stream is, for [`roll_back`](Self::roll_back) to return to.
+    /// Saves the current position for [`roll_back`](Self::roll_back).
     #[inline]
     pub(crate) fn mark(&self) -> Mark {
         Mark {
@@ -52,13 +52,11 @@ impl Writer {
         }
     }
 
-    /// Returns to `mark`, dropping what was appended since: for a write whose `fill` panicked.
-    /// What lies past the end in the rings or the staging line is garbage nobody reads.
+    /// Discards an unwound write by restoring the logical end of the stream.
     ///
-    /// The bytes staged at `mark` may be gone from the staging line: once their line went to the
-    /// rings, staging took later elements. Then the rings hold them, so they stay written, and
-    /// the line is left partly visible, as after `flush_staged`. `append` records the state as
-    /// soon as it sends a staged line, so `written` tells whether it did.
+    /// If `append` emitted the old staged prefix, its buffer may already hold
+    /// newer data. Keep that prefix in the ring as if it had been flushed.
+    /// Bytes beyond the restored end are never published.
     #[inline]
     pub(crate) fn roll_back(&mut self, mark: Mark) {
         if mark.staged != 0 && self.written != mark.written {
@@ -77,13 +75,11 @@ impl Writer {
         debug_assert!(self.written >= tail);
         let ring_room = capacity - (self.written - tail);
 
-        // Must subtract staged capacity, in case the user fills entire ring and then issues `flush()` with stage non-empty.
         debug_assert!(ring_room >= self.staged);
         ring_room - self.staged
     }
 
-    /// Writes `len` elements from each of `input`, and returns whether `written` moved. Never
-    /// publishes.
+    /// Accepts `len` elements per channel. Returns whether `written` advanced.
     ///
     /// # Safety
     /// Each of `input` points at `len` elements, which take at most [`room`](Self::room) bytes.
@@ -215,15 +211,12 @@ impl Writer {
         self.written += LINE_BYTES;
     }
 
-    /// Appends `n` elements, element `i` from `f(i)`, after what is written and staged. Elements
-    /// go to the staging line, whole lines straight to the rings with non-temporal stores. Never
-    /// publishes.
+    /// Generates `n` elements per channel. Builds whole lines locally and
+    /// stages only the final partial line.
     ///
-    /// State is read once and written back once, so `f`'s stores can't make the compiler reload
-    /// it, and once more when a staged line goes to the rings. So if `f` panics, the state holds
-    /// what was there before this call, or more, and the staging line agrees with it: the
-    /// elements of this call are lost, the bytes past the end are garbage, and
-    /// [`roll_back`](Self::roll_back) can return to a mark taken before.
+    /// Keep cursors local across calls to `f` to avoid aliasing reloads.
+    /// Checkpoint immediately after emitting an existing staged line so
+    /// [`roll_back`](Self::roll_back) can recover its prefix if `f` panics.
     ///
     /// # Safety
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`, and the stream position is a
@@ -278,8 +271,7 @@ impl Writer {
             emit_line(rings, src, 0, written);
             written += LINE_BYTES;
             staged = 0;
-            // Staging takes later elements now, over the bytes staged before: recorded, for
-            // `roll_back` after a panic in `f`.
+            // Checkpoint before reusing the staging buffer.
             self.written = written;
             self.staged = 0;
         }
@@ -313,8 +305,8 @@ impl Writer {
         self.staged = staged;
     }
 
-    /// Writes the staged bytes to the rings with plain stores, after `written`, and returns
-    /// whether there were any. The write that staged them made room for them.
+    /// Copies any staged bytes into their reserved space with ordinary stores.
+    /// Returns whether `written` advanced.
     ///
     /// # Safety
     /// `rings` are alive, and are the rings `staging` stages for.
