@@ -5,15 +5,14 @@ use stream_ring::lockstep::{Auto, ConsumerPolicy, Producer, ReadChunk, StreamRin
 const LINE: usize = 128;
 
 // Stream positions in bytes. `written` is what the rings hold: a line when it fills, and all of
-// it on `flush`; after a `flush`, the rest of that line as soon as it is pushed. Every push and
-// write ends on a boundary, and `release` publishes up to the last boundary at or below `written`.
-// A failed push, a partial push that fits nothing included, releases, and flushes instead when it
-// wouldn't fit even once the consumer pops all a release could give it.
+// it on `flush`; after a `flush`, the rest of that line as soon as it is pushed. `release` publishes
+// up to `written`, and the consumer pops the whole elements before it. A failed push, a partial push
+// that fits nothing included, releases, and flushes instead when it wouldn't fit even once the
+// consumer pops all a release could give it.
 #[derive(Default)]
 struct Model<const K: usize, const CAPACITY: usize> {
     pushed: usize,
     written: usize,
-    boundaries: Vec<usize>, // ends of pushes and writes, oldest first, from the published one on
     published: usize,
     popped: usize,
 }
@@ -34,16 +33,10 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
         (self.published - self.popped) / Self::SIZE
     }
 
-    // The last boundary at or below `written`.
-    fn publishable(&self) -> usize {
-        let at = self.boundaries.partition_point(|&b| b <= self.written);
-        at.checked_sub(1)
-            .map_or(self.published, |at| self.boundaries[at])
-    }
-
     // `free` once the consumer pops all a release could give it.
     fn free_once_drained(&self) -> usize {
-        (Self::RING - (self.pushed - self.publishable())) / Self::SIZE
+        let drained = self.written / Self::SIZE * Self::SIZE;
+        (Self::RING - (self.pushed - drained)) / Self::SIZE
     }
 
     fn to_push(&self, len: usize) -> [Vec<[u32; K]>; 2] {
@@ -76,7 +69,6 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
         if self.written.is_multiple_of(LINE) {
             self.written = self.written.max(self.pushed / LINE * LINE);
         }
-        self.boundaries.push(self.pushed);
         true
     }
 
@@ -86,8 +78,7 @@ impl<const K: usize, const CAPACITY: usize> Model<K, CAPACITY> {
     }
 
     fn release(&mut self) {
-        self.published = self.publishable();
-        self.boundaries.retain(|&b| b >= self.published);
+        self.published = self.written;
     }
 
     fn flush(&mut self) {

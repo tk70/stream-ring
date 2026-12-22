@@ -97,7 +97,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// Appends one value per channel. Returns `false` if the ring is full.
     ///
     /// Success does not publish the element. Call [`release`](Self::release)
-    /// to publish complete writes or [`flush`](Self::flush) to include staged data.
+    /// to publish complete lines or [`flush`](Self::flush) to include staged data.
     ///
     /// A push or write that fails for lack of space publishes earlier data
     /// so the consumer can make room.
@@ -145,7 +145,6 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// Partial lines are still staged as in [`push`](Self::push).
     /// Returns `false` without calling `fill` if `len` won't fit.
     ///
-    /// All segments appended by `fill` form one batch for [`release`](Self::release).
     /// Unused space remains free. If `fill` unwinds, only elements appended
     /// by this call are discarded.
     /// Requires a power-of-two size for `T`, at most 128 bytes.
@@ -182,11 +181,12 @@ impl<T: Copy, const N: usize> Producer<T, N> {
         }
     }
 
-    /// Makes complete pushes and writes visible to the [`Consumer`].
+    /// Makes elements already written to the ring visible to the [`Consumer`].
     ///
-    /// The producer stages partial 128-byte lines locally. If even one
-    /// byte of a batch is still staged, `release` publishes **none** of
-    /// that batch. To make **all** pushed elements visible now, call [`flush`](Self::flush).
+    /// The producer stages partial 128-byte lines locally. `release` skips
+    /// elements that are still staged, even in part, so it may expose only a
+    /// prefix of a push or write. To make **all** pushed elements visible now,
+    /// call [`flush`](Self::flush).
     ///
     /// ```
     /// # use stream_ring::lockstep::StreamRing;
@@ -194,10 +194,10 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// assert!(producer.push_entire_slice(&[&[7; 33]])); // One full line plus one u32.
     ///
     /// producer.release();
-    /// assert_eq!(consumer.pop(), None); // Even the first element is unavailable.
+    /// assert_eq!(consumer.slots(), 32); // The last value is still staged.
     ///
     /// producer.flush();
-    /// assert_eq!(consumer.pop(), Some([7]));
+    /// assert_eq!(consumer.slots(), 33);
     /// ```
     ///
     /// # Hiding store latency
@@ -237,7 +237,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     }
 
     /// Makes **all** pushed elements visible to the [`Consumer`], including
-    /// batches with staged data. Dropping the producer also flushes it.
+    /// those still staged. Dropping the producer also flushes it.
     ///
     /// The producer uses ordinary stores for staged bytes and subsequent
     /// writes to the rest of that line. Flushing after every small push can

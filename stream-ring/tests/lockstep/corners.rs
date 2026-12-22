@@ -110,11 +110,11 @@ fn odd_sized_elements() {
     let (mut producer, mut consumer) = StreamRing::<Sample, 1>::new(10);
     assert_eq!(producer.capacity(), 18);
 
-    // 3 samples take 168 bytes. The first 128-byte line is in the ring, holding 2 whole samples,
-    // but a release publishes whole pushes only: none of these.
+    // 3 samples take 168 bytes. The first 128-byte line is in the ring: 2 whole samples, and the
+    // front of the third, which waits for its staged rest.
     assert!(producer.push_entire_slice(&[&samples[..3]]));
     producer.release();
-    assert_eq!(consumer.slots(), 0);
+    assert_eq!(consumer.slots(), 2);
     producer.flush();
     assert_eq!(consumer.slots(), 3);
     for sample in &samples[..3] {
@@ -146,11 +146,10 @@ fn partial_visibility() {
     producer.release();
     assert_eq!(consumer.slots(), 7);
 
-    // Up to the line end goes to the ring, the rest is staged: the push isn't whole in the ring,
-    // so a release publishes none of it.
+    // Up to the line end goes to the ring, and a release publishes it. The rest is staged.
     assert!(producer.push_entire_slice(&[&input[7..40]]));
     producer.release();
-    assert_eq!(consumer.slots(), 7);
+    assert_eq!(consumer.slots(), 32);
     producer.flush();
     assert_eq!(consumer.slots(), 40);
 
@@ -221,12 +220,12 @@ fn staged_elements_take_room() {
     assert!(!producer.push_entire_slice(&[&[0; 32]]));
     assert_eq!((producer.slots(), consumer.slots()), (12, 20));
 
-    // The push finishes the flushed line in the ring, and stages the rest: not whole in the ring,
-    // so not released.
+    // The push finishes the flushed line in the ring, which a release publishes, and stages the
+    // rest.
     consumer.read_chunk(20).unwrap().commit_all();
     assert!(producer.push_entire_slice(&[&[0; 32]]));
     producer.release();
-    assert_eq!((producer.slots(), consumer.slots()), (0, 0));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 12));
 }
 
 // A push that fails while the consumer can free the room by popping what it sees leaves the staged
@@ -280,10 +279,10 @@ fn single_push_publishes_what_blocks_it_po2() {
     assert!(producer.push([32]));
 }
 
-// A failed push releases what is whole in the ring, and leaves the staged elements staged when
-// the consumer doesn't need them to free the room.
+// A failed push releases what is in the ring, and leaves the staged elements staged when the
+// consumer doesn't need them to free the room.
 #[test]
-fn failed_push_releases_whole_pushes() {
+fn failed_push_releases_what_is_in_the_ring() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
     assert!(producer.push_entire_slice(&[&(0..32).collect::<Vec<_>>()]));
     assert!(producer.push_entire_slice(&[&(32..52).collect::<Vec<_>>()]));
@@ -298,17 +297,36 @@ fn failed_push_releases_whole_pushes() {
     assert!(producer.push_entire_slice(&[&[52; 13]]));
 }
 
-// A failed push flushes when the consumer couldn't free the room with what a release gives it:
-// here the push still staged is the only one, and none of it can be released.
+// The same with one push partly in the ring: the consumer can free the room with its first line, so
+// the rest of it stays staged.
 #[test]
-fn failed_push_flushes_a_push_not_whole_in_the_ring() {
+fn failed_push_releases_the_front_of_a_push() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
     assert!(producer.push_entire_slice(&[&(0..52).collect::<Vec<_>>()]));
-    producer.release();
     assert_eq!((producer.slots(), consumer.slots()), (12, 0));
 
     assert!(!producer.push_entire_slice(&[&[52; 13]]));
-    assert_eq!((producer.slots(), consumer.slots()), (12, 52));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 32));
+}
+
+// A failed push flushes when the consumer couldn't free the room with what a release gives it. The
+// 12-byte element that crosses the line end counts with the staged ones: the consumer pops 10 of the
+// 15, which leaves room for 16 of the ring's 21, not for 17.
+#[test]
+fn failed_push_flushes_when_a_split_element_takes_its_room() {
+    for (wanted, seen) in [(16, 10), (17, 15)] {
+        let (mut producer, mut consumer) = StreamRing::<[u32; 3], 1>::new(21);
+        assert_eq!(producer.capacity(), 21);
+        assert!(producer.push_entire_slice(&[&[[7; 3]; 15]]));
+        producer.release();
+        assert_eq!((producer.slots(), consumer.slots()), (6, 10));
+
+        assert!(!producer.push_entire_slice(&[&vec![[8; 3]; wanted]]));
+        assert_eq!((producer.slots(), consumer.slots()), (6, seen));
+
+        consumer.read_chunk(seen).unwrap().commit_all();
+        assert!(producer.push_entire_slice(&[&vec![[8; 3]; wanted]]));
+    }
 }
 
 #[test]

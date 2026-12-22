@@ -4,7 +4,8 @@ use crate::line::CachePadded;
 use crate::nt;
 use crate::ring::{Ring, RingPtr};
 
-// Both cursors count bytes per channel. The producer publishes only batch boundaries.
+// Both cursors count bytes per channel. `head` can end inside an element, and the consumer reads
+// only the whole elements before it.
 pub(crate) struct Shared<const N: usize> {
     pub(crate) rings: [Ring; N], // all of one length
     pub(crate) head: CachePadded<AtomicU64>,

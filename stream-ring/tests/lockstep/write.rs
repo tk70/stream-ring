@@ -128,7 +128,7 @@ fn write_that_panics_is_undone() {
                     panic::catch_unwind(AssertUnwindSafe(|| write_panicking(&mut producer, at)));
                 assert!(unwound.is_err());
 
-                // Released, only whole pushes before the write.
+                // Released, only elements pushed before the write.
                 producer.release();
                 let seen = pop_all(&mut consumer);
                 assert!(
@@ -166,5 +166,22 @@ fn producer_dropped_by_a_panicking_write_flushes_none_of_it() {
         }));
         assert!(unwound.is_err());
         assert_eq!(pop_all(&mut consumer), [1, 2, 3]);
+    }
+}
+
+// The lines a write fills are in the ring, so a release publishes them, and the staged rest waits.
+#[test]
+fn release_publishes_the_front_of_a_write() {
+    let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(128);
+    assert!(producer.write(40, |w| {
+        w.append_with(20, |i| [i as u32, !(i as u32)]);
+        w.append_with(20, |i| [20 + i as u32, !(20 + i as u32)]);
+    }));
+    producer.release();
+    assert_eq!(consumer.slots(), 32);
+    producer.flush();
+    assert_eq!(consumer.slots(), 40);
+    for i in 0..40 {
+        assert_eq!(consumer.pop(), Some([i, !i]));
     }
 }

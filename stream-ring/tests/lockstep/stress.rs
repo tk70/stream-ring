@@ -167,8 +167,7 @@ fn thread_odd_sized_elements<const BEFORE: bool>() {
 }
 
 // Writes of 1 to 61 elements of 8 bytes, each in three segments, appended either way, so they end
-// inside lines and wrap the ring. The consumer reads whole writes only: a write that is visible
-// at all is visible whole.
+// inside lines and wrap the ring. The consumer pops what is visible, parts of writes included.
 fn thread_writes<const BEFORE: bool>() {
     const COUNT: u64 = 1_000_000;
     let (mut producer, mut consumer) = StreamRing::<u64, 2>::new(96);
@@ -201,24 +200,15 @@ fn thread_writes<const BEFORE: bool>() {
     });
 
     let mut received = 0u64;
-    let mut writes = 0u64;
+    let (mut a, mut b) = ([0; 61], [0; 61]);
     while received < COUNT {
-        let len = (1 + writes % 61).min(COUNT - received) as usize;
-        let (mut a, mut b) = (vec![0; len], vec![0; len]);
-        let slots = consumer.slots();
-        // Whole writes only: what is visible ends on a write's end.
-        assert!(
-            slots == 0 || slots >= len,
-            "a write seen in part: {slots} of {len}"
-        );
-        if consumer.pop_entire_slice(&mut [&mut a, &mut b]) {
-            for i in 0..len {
-                assert_eq!(a[i], received + i as u64);
-                assert_eq!(b[i], !a[i]);
-            }
-            received += len as u64;
-            writes += 1;
-        } else {
+        let n = consumer.pop_partial_slice(&mut [&mut a, &mut b]);
+        for i in 0..n {
+            assert_eq!(a[i], received + i as u64);
+            assert_eq!(b[i], !a[i]);
+        }
+        received += n as u64;
+        if n == 0 {
             hint::spin_loop();
         }
     }

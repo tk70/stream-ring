@@ -50,10 +50,10 @@ pub trait Consumer<T>: Send {
 pub struct StreamRing<R>(PhantomData<R>);
 
 // Where the producer releases. Before each push: the release waits only for the stores of the
-// pushes before it, and the newest push waits for the next release. After each push: the push is
-// visible at once if all its bytes are in the ring, and the release waits for its stores. A push
-// that ends in the staged line waits either way, until later pushes fill the line, so with small
-// pushes most releases find nothing new.
+// pushes before it, and the newest push waits for the next release. After each push: its
+// elements in the ring are visible at once, and the release waits for their stores. Those in the
+// staged line wait either way, until later pushes fill the line, so with small pushes most releases
+// find nothing new.
 pub trait Release: Send + 'static {
     const NAME: &str;
     // Before each push, else after. Only when `EVERY` is 1.

@@ -69,9 +69,9 @@ pub mod independent;
 /// One element is `[T; N]`. Slice operations take one equally long slice per
 /// channel, matching the layout in memory. Counts are per channel.
 ///
-/// Each push or write becomes visible in full. The consumer can still read
-/// any number of elements: the ring does not record batch boundaries.
-/// Pops and chunk commits return space to the producer immediately.
+/// Elements become visible one by one across all channels, not one push at a
+/// time: the consumer can see a prefix of a push or write, and read any number
+/// of elements. Pops and chunk commits return space to the producer immediately.
 ///
 /// For example, push separate left and right audio buffers and pop one
 /// stereo frame at a time:

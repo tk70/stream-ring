@@ -192,8 +192,8 @@ fn benchmark<R: Ring>(cpus: [Cpu; 2], bytes: usize, r: f64) -> (f64, f64, Workin
             for k in 0..WARM_UP_ITERATIONS {
                 stream_half(&mut producer, k);
             }
-            // The last warm-up half, all of it: a release may hold back the last push until the
-            // next, and the consumer waits for the whole half before the barrier.
+            // The last warm-up half, all of it: `release` leaves the staged rest of the last push,
+            // and the consumer waits for the whole half before the barrier.
             producer.flush();
             start.wait();
             let begin = Instant::now();

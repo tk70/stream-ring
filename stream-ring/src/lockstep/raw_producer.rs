@@ -9,15 +9,12 @@ use crate::nt;
 use crate::ring::RingPtr;
 use crate::writer::{Mark, Writer};
 
-/// Tracks three byte positions per stream: `published <= publishable <= written`.
-/// `publishable` is the latest complete batch boundary in the rings. No
-/// boundary list is needed: when `written` advances, it lands either inside
-/// the current batch or exactly at its end. See [`Self::moved`].
+/// Publishes everything in the rings, up to `written`. That can end inside an
+/// element whose rest is staged: the consumer reads only the whole ones before it.
 #[repr(C)]
 pub(crate) struct Producer<const N: usize> {
-    writer: Writer, // `written` runs ahead of `publishable`, which runs ahead of `published`
+    writer: Writer, // `written` runs ahead of `published`
     tail: u64,      // the consumer's, when last loaded: the room it leaves is there at least
-    publishable: u64, // the last boundary at or below `written`: what `release` publishes
     published: u64, // `head` as this end last stored it
     rings: [RingPtr; N],
     shared: Arc<Shared<N>>,
@@ -29,7 +26,6 @@ impl<const N: usize> Producer<N> {
         Self {
             writer: Writer::new(),
             tail: 0,
-            publishable: 0,
             published: 0,
             rings: shared.ring_ptrs(),
             shared,
@@ -45,20 +41,16 @@ impl<const N: usize> Producer<N> {
 
         if self.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(byte_len);
+            self.failed::<T>(byte_len);
             return false;
         }
 
-        let start = self.position();
         let input = input.map(|s| s.as_ptr());
         // SAFETY: the caller's `len`, and the room checked above. `shared` keeps the rings alive.
-        let moved = unsafe {
+        unsafe {
             self.writer
                 .write(&mut self.staging, &self.rings, input, len)
         };
-        if moved {
-            self.moved(start);
-        }
         true
     }
 
@@ -70,24 +62,20 @@ impl<const N: usize> Producer<N> {
     pub(crate) unsafe fn push_single<T: Copy>(&mut self, value: [T; N]) -> bool {
         if self.room_for(size_of::<T>() as u64) < size_of::<T>() as u64 {
             cold_path();
-            self.failed(size_of::<T>() as u64);
+            self.failed::<T>(size_of::<T>() as u64);
             return false;
         }
 
         // SAFETY: the caller's size, and the room checked above. `shared` keeps the rings alive.
-        let moved = unsafe {
+        unsafe {
             self.writer
                 .write_single(&mut self.staging, &self.rings, value)
         };
-        if moved {
-            // An element never crosses a line, so `written` moved to its end.
-            self.publishable = self.writer.written();
-        }
         true
     }
 
-    /// Reserves `len` elements before calling `fill`. Treats all appends as
-    /// one batch and rolls them back together on unwind.
+    /// Reserves `len` elements before calling `fill`. Rolls back all appends
+    /// on unwind, including any lines already streamed into the rings.
     ///
     /// # SAFETY
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`. `fill` appends at most `len`
@@ -99,12 +87,10 @@ impl<const N: usize> Producer<N> {
 
         if self.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(byte_len);
+            self.failed::<T>(byte_len);
             return false;
         }
 
-        let start = self.position();
-        let written = self.writer.written();
         let undo = Undo {
             mark: self.writer.mark(),
             producer: &mut *self,
@@ -112,9 +98,6 @@ impl<const N: usize> Producer<N> {
         fill(undo.producer);
         // Done: nothing to undo. It holds only a borrow, so forgetting it leaks nothing.
         core::mem::forget(undo);
-        if self.writer.written() != written {
-            self.moved(start);
-        }
         true
     }
 
@@ -129,32 +112,28 @@ impl<const N: usize> Producer<N> {
         unsafe { self.writer.append(&mut self.staging, &self.rings, n, f) }
     }
 
-    /// Publishes complete batches. Skip both fence and store if none are new.
+    /// Publishes what the rings hold. Skip both fence and store if nothing is new.
     #[inline]
     pub(crate) fn release(&mut self) {
-        let publishable = self.publishable;
-        if publishable != self.published {
-            self.publish(publishable);
+        let written = self.writer.written();
+        if written != self.published {
+            // Orders the non-temporal stores before it, the Release store the plain ones.
+            nt::fence();
+            self.shared.head.0.store(written, Ordering::Release);
+            self.published = written;
         }
     }
 
-    // A staged suffix excludes the entire current batch from publication.
-    #[inline]
-    fn moved(&mut self, start: u64) {
-        let written = self.writer.written();
-        debug_assert!(start < written && written <= self.position());
-        self.publishable = if self.writer.staged() == 0 {
-            written
-        } else {
-            start
-        };
-    }
-
-    /// Simulate a consumer draining through `publishable`. Flush only if
-    /// that would still leave too little room to retry `wanted` bytes.
+    /// Publish earlier writes on failure. Simulate a consumer draining them,
+    /// and flush if a retry of `wanted` bytes still wouldn't fit.
+    ///
+    /// The consumer pops whole `T`s. If `written` ends inside one, that element's
+    /// first bytes keep their room until a flush, as the staged ones do.
     #[inline(never)]
-    fn failed(&mut self, wanted: u64) {
-        if self.writer.room(self.capacity(), self.publishable) < wanted {
+    fn failed<T>(&mut self, wanted: u64) {
+        let written = self.writer.written();
+        let drained = written - written % size_of::<T>() as u64;
+        if self.writer.room(self.capacity(), drained) < wanted {
             self.flush();
         } else {
             self.release();
@@ -166,23 +145,7 @@ impl<const N: usize> Producer<N> {
     pub(crate) fn flush(&mut self) {
         // SAFETY: `shared` keeps the rings alive.
         unsafe { self.writer.flush_staged(&self.staging, &self.rings) };
-        // Nothing staged: `written` is where the last push ended.
-        self.publishable = self.writer.written();
         self.release();
-    }
-
-    // The fence orders the non-temporal stores before it, the Release store the plain ones.
-    #[inline]
-    fn publish(&mut self, position: u64) {
-        nt::fence();
-        self.shared.head.0.store(position, Ordering::Release);
-        self.published = position;
-    }
-
-    // End of everything pushed, staged bytes included: where the next push starts.
-    #[inline]
-    fn position(&self) -> u64 {
-        self.writer.written() + self.writer.staged()
     }
 
     /// Lower bound on free bytes. Refresh the tail only if `wanted` might not fit.
@@ -222,13 +185,7 @@ struct Undo<'a, const N: usize> {
 impl<const N: usize> Drop for Undo<'_, N> {
     #[cold]
     fn drop(&mut self) {
-        let producer = &mut *self.producer;
-        producer.writer.roll_back(self.mark);
-        // With nothing staged, the stream ends in the rings, where the write started: on the
-        // boundary of the push before it.
-        if producer.writer.staged() == 0 {
-            producer.publishable = producer.writer.written();
-        }
+        self.producer.writer.roll_back(self.mark);
     }
 }
 

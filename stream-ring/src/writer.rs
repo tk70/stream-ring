@@ -31,12 +31,6 @@ impl Writer {
         }
     }
 
-    /// Bytes staged, after `written`.
-    #[inline]
-    pub(crate) fn staged(&self) -> u64 {
-        self.staged
-    }
-
     /// Exclusive upper bound for publication, in bytes per channel.
     #[inline]
     pub(crate) fn written(&self) -> u64 {
