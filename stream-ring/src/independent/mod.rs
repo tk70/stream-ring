@@ -98,8 +98,7 @@ impl<T: Copy> Producer<T> {
     /// to publish complete lines or [`flush`](Self::flush) to include staged data.
     ///
     /// A push or write that fails for lack of space publishes earlier data
-    /// so the consumer can make room. It also flushes this channel if the
-    /// request would still be too large after a release and drain.
+    /// so the consumer can make room.
     #[inline]
     pub fn push(&mut self, channel: usize, value: T) -> bool {
         // A `const` condition, so `T` only ever compiles to one of the two.
@@ -113,17 +112,19 @@ impl<T: Copy> Producer<T> {
 
     /// Appends all of `input` to `channel`, or returns `false` and appends nothing.
     ///
-    /// As with [`push`](Self::push), publication is separate. A single
-    /// [`release`](Self::release) may expose only a prefix of `input`.
+    /// Success does not make the data visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication and full-channel behavior.
     #[inline]
     pub fn push_entire_slice(&mut self, channel: usize, input: &[T]) -> bool {
         // SAFETY: `input` has `input.len()` elements.
         unsafe { self.raw.push(channel, input.as_ptr(), input.len()) }
     }
 
-    /// Appends as much of `input` as fits in `channel`. Returns the number of
-    /// elements accepted, so `&input[count..]` remains. See [`push`](Self::push)
-    /// for publication and full-channel behavior.
+    /// Appends the longest prefix of `input` that fits in `channel`.
+    /// Returns the number of elements appended.
+    ///
+    /// Appended elements are not automatically visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication details.
     #[inline]
     pub fn push_partial_slice(&mut self, channel: usize, input: &[T]) -> usize {
         let room = self.raw.room_for(channel, size_of_val(input) as u64);
@@ -137,13 +138,13 @@ impl<T: Copy> Producer<T> {
         count
     }
 
-    /// Generates up to `len` elements for `channel` without requiring the caller
-    /// to buffer the batch. The producer still stages partial lines as it does
-    /// for [`push`](Self::push). Returns `false` without calling `fill` if `len` won't fit.
+    /// Generates up to `len` elements directly into `channel`.
+    /// Returns `false` without calling `fill` if `len` won't fit.
+    /// See [`push`](Self::push) for publication details.
     ///
-    /// Unused space remains free. If `fill` unwinds, only elements appended by
-    /// this call are discarded. Publication works as for [`push_entire_slice`](Self::push_entire_slice).
-    /// Requires a power-of-two element size, at most 128 bytes.
+    /// Unused space remains free. If `fill` unwinds, only elements appended
+    /// by this call are discarded.
+    /// Requires a power-of-two size for `T`, at most 128 bytes.
     ///
     /// ```
     /// use stream_ring::independent::StreamRing;
@@ -182,10 +183,12 @@ impl<T: Copy> Producer<T> {
         }
     }
 
-    /// Makes elements already written to each ring visible to the [`Consumer`].
+    /// Makes complete elements already written to each ring visible to the [`Consumer`].
+    /// The producer may stall until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
     ///
-    /// A push can leave some elements in the producer's staging buffer until
-    /// later pushes complete a 128-byte line. `release` skips those elements.
+    /// The producer stages partial 128-byte lines per channel. If any part of an element is still staged,
+    /// `release` skips that element, so the consumer may see only a prefix of a push or write.
     /// To make **all** pushed elements visible now, call [`flush`](Self::flush).
     ///
     /// ```
@@ -205,10 +208,9 @@ impl<T: Copy> Producer<T> {
     ///
     /// # Hiding store latency
     ///
-    /// Publication uses one store fence, then updates each changed channel
-    /// separately. Right after a push, the fence can stall the producer for
-    /// tens to hundreds of cycles while non-temporal stores become globally
-    /// visible. Do useful work between the push and `release` when possible:
+    /// Publication uses one store fence, then updates each changed channel separately.
+    /// Immediately after a push, the fence can stall the producer for tens to hundreds of cycles.
+    /// To hide this latency, do useful work between the push and `release`:
     ///
     /// ```
     /// # use stream_ring::independent::StreamRing;
@@ -218,8 +220,7 @@ impl<T: Copy> Producer<T> {
     /// producer.release();
     /// ```
     ///
-    /// If one batch of delay is acceptable, publish at the start of the next
-    /// iteration instead:
+    /// If the consumer can tolerate a delay of one batch, publish at the start of the next iteration instead:
     ///
     /// ```
     /// # use stream_ring::independent::StreamRing;
@@ -235,13 +236,15 @@ impl<T: Copy> Producer<T> {
         self.raw.release();
     }
 
-    /// Makes **all** pushed elements visible to the [`Consumer`], including
-    /// those still staged in each channel. Dropping the producer also flushes it.
+    /// Makes **all** pushed elements visible to the [`Consumer`], including those [`release`](Self::release)
+    /// leaves staged. Dropping the producer also flushes it.
     ///
-    /// The producer uses ordinary stores for staged bytes and subsequent
-    /// writes to the rest of that line. Flushing after every small push can
-    /// be slower than a conventional SPSC ring. Prefer [`release`](Self::release)
-    /// when the consumer can tolerate delayed visibility.
+    /// Like `release`, `flush` can stall the producer until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
+    ///
+    /// The producer uses ordinary stores for staged bytes and for subsequent writes to the rest of each partial line.
+    /// Flushing after every push can be slower than using a conventional SPSC ring.
+    /// Prefer [`release`](Self::release) when the consumer can tolerate delayed visibility.
     pub fn flush(&mut self) {
         self.raw.flush();
     }

@@ -142,8 +142,8 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     }
 
     /// Generates up to `len` elements directly into the ring.
-    /// Partial lines are still staged as in [`push`](Self::push).
     /// Returns `false` without calling `fill` if `len` won't fit.
+    /// See [`push`](Self::push) for publication details.
     ///
     /// Unused space remains free. If `fill` unwinds, only elements appended
     /// by this call are discarded.
@@ -181,12 +181,13 @@ impl<T: Copy, const N: usize> Producer<T, N> {
         }
     }
 
-    /// Makes elements already written to the ring visible to the [`Consumer`].
+    /// Makes complete elements visible to the [`Consumer`] across all channels at once.
+    /// The producer may stall until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
     ///
-    /// The producer stages partial 128-byte lines locally. `release` skips
-    /// elements that are still staged, even in part, so it may expose only a
-    /// prefix of a push or write. To make **all** pushed elements visible now,
-    /// call [`flush`](Self::flush).
+    /// The producer stages partial 128-byte lines per channel. If any part of an element is still staged,
+    /// `release` skips that element, so the consumer may see only a prefix of a push or write.
+    /// To make **all** pushed elements visible now, call [`flush`](Self::flush).
     ///
     /// ```
     /// # use stream_ring::lockstep::StreamRing;
@@ -194,18 +195,20 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// assert!(producer.push_entire_slice(&[&[7; 33]])); // One full line plus one u32.
     ///
     /// producer.release();
-    /// assert_eq!(consumer.slots(), 32); // The last value is still staged.
+    /// for _ in 0..32 {
+    ///     assert_eq!(consumer.pop(), Some([7]));
+    /// }
+    /// assert_eq!(consumer.pop(), None); // The last value is still staged.
     ///
     /// producer.flush();
-    /// assert_eq!(consumer.slots(), 33);
+    /// assert_eq!(consumer.pop(), Some([7]));
     /// ```
     ///
     /// # Hiding store latency
     ///
     /// One store fence and one cursor update publish all channels together.
-    /// Right after a push, the fence can stall the producer for tens to hundreds
-    /// of cycles while non-temporal stores become globally visible. Do useful
-    /// work between the push and `release` when possible:
+    /// Immediately after a push, the fence can stall the producer for tens to hundreds of cycles.
+    /// To hide this latency, do useful work between the push and `release`:
     ///
     /// ```
     /// # use stream_ring::lockstep::StreamRing;
@@ -218,8 +221,7 @@ impl<T: Copy, const N: usize> Producer<T, N> {
     /// producer.release();
     /// ```
     ///
-    /// If one batch of delay is acceptable, publish at the start of the next
-    /// iteration instead:
+    /// If the consumer can tolerate a delay of one batch, publish at the start of the next iteration instead:
     ///
     /// ```
     /// # use stream_ring::lockstep::StreamRing;
@@ -236,13 +238,15 @@ impl<T: Copy, const N: usize> Producer<T, N> {
         self.raw.release()
     }
 
-    /// Makes **all** pushed elements visible to the [`Consumer`], including
-    /// those still staged. Dropping the producer also flushes it.
+    /// Makes **all** pushed elements visible to the [`Consumer`], including those [`release`](Self::release)
+    /// leaves staged. Dropping the producer also flushes it.
     ///
-    /// The producer uses ordinary stores for staged bytes and subsequent
-    /// writes to the rest of that line. Flushing after every small push can
-    /// be slower than a conventional SPSC ring. Prefer [`release`](Self::release)
-    /// when the consumer can tolerate delayed visibility.
+    /// Like `release`, `flush` can stall the producer until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
+    ///
+    /// The producer uses ordinary stores for staged bytes and for subsequent writes to the rest of each partial line.
+    /// Flushing after every push can be slower than using a conventional SPSC ring.
+    /// Prefer [`release`](Self::release) when the consumer can tolerate delayed visibility.
     pub fn flush(&mut self) {
         self.raw.flush()
     }
