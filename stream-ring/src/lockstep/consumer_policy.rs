@@ -2,73 +2,62 @@ use core::ptr;
 
 use crate::nt;
 
-/// A line of the ring: what the flushing policies flush at once, and the alignment of the lines
-/// every run lies in. One cache line on Apple's cores, two elsewhere.
+/// Evict in 128-byte units so we never evict half-read 128-byte hardware lines.
 const LINE: usize = nt::LINE_BYTES;
-/// Bytes `nt::copy_line` and `nt::load_line_nt` copy, and `nt::flush_line` evicts at least.
+/// Width of a single copy and stride between cache maintenance instructions.
 const CACHE_LINE: usize = nt::CACHE_LINE_BYTES;
-/// Ring lines [`FlushLagged`]'s flushes trail its copy by: 512 bytes, the 8 lines of 64 the
-/// research benchmark trails by.
+/// Match the research benchmark's 512-byte lag.
 const FLUSH_LAG: usize = 4;
 
-/// How the consumer reads published bytes out of the rings, and what it leaves of them in its
-/// caches. Chosen at compile time.
+/// Selects how a [`Consumer`](super::Consumer) copies data and manages cache residency.
 ///
-/// The hooks take runs: bytes of one ring that don't wrap, between the consumer's `tail` and the
-/// producer's `head`. A read across the ring's end is two runs. A ring is whole lines of
-/// [`nt::LINE_BYTES`], aligned to it, so every line a run touches is in the ring. Past a run's end
-/// may be bytes the producer is still writing, so a hook loads, prefetches and flushes nothing
-/// there: the flushing policies flush only the lines a read reaches the end of, and the line it
-/// ends inside waits for the read that finishes it. That one flushes the line whole, the bytes
-/// the earlier read took included, so each line is flushed once, by whichever read path gets to
-/// its end.
+/// ```
+/// use stream_ring::lockstep::{Memcpy, StreamRing};
 ///
-/// What each read path hands the policy:
-/// - `pop_entire_slice` and `pop_partial_slice` copy with [`copy`](Self::copy).
-/// - `pop` and `peek` read their element with plain loads under every policy: a hint or a
-///   non-temporal load for each element would cost more than it saves. `pop` then hands the
-///   element to [`before_release`](Self::before_release). `peek` releases nothing, so it hands
-///   over nothing.
-/// - A `ReadChunk` is read in place by the user's own loads, so no policy changes how it's
-///   loaded. `commit` and `commit_all` hand what they release to
-///   [`before_release`](Self::before_release), where the flushing policies flush it, all three
-///   alike: a flush can't interleave with loads the policy doesn't make.
+/// let (producer, consumer) = StreamRing::<u32, 2, Memcpy>::new(1024);
+/// ```
 ///
-/// The flushing policies, [`FlushLagged`] and [`FlushAfter`], evict what the
-/// consumer read from every cache level with [`nt::flush_line`]. They flush whole ring lines, each
-/// as its two 64-byte cache lines: on Apple's cores, whose cache lines are 128 bytes, flushing
-/// half of one evicts all of it, so a copy would fetch the other half again, and at the end of a
-/// read would evict bytes past it. Where the CPU can't flush ([`nt::can_flush`]: x86_64 without
-/// `CLFLUSHOPT`, targets other than x86_64 and aarch64), they copy as [`Memcpy`] and flush
-/// nothing.
+/// | Operation | Policy hook |
+/// |---|---|
+/// | Slice pop | [`copy`](Self::copy) only |
+/// | `pop` | Ordinary loads, then [`before_release`](Self::before_release) |
+/// | Chunk commit | `before_release` on the committed prefix, even if unread |
+/// | `peek` or borrowing a chunk | None |
+///
+/// Each hook handles one contiguous byte range in one channel. A read that
+/// wraps passes two ranges. The allocation starts and ends on 128-byte
+/// boundaries, but a range can start or end anywhere within a line.
+///
+/// [`FlushAfter`] and [`FlushLagged`] evict a line only when the range reaches
+/// its end. Both fall back to [`Memcpy`] when [`nt::can_flush`] is false.
 pub trait ConsumerPolicy {
-    /// Copies the run of `len` bytes at `src` to `dst`.
+    /// Copies exactly `len` bytes from `src` to `dst`. Defaults to a plain copy.
+    /// Implementations must preserve the bytes and keep accesses within the
+    /// supplied ranges. The producer may be writing beyond `src + len`.
     ///
     /// # Safety
-    /// `src..src + len` is a run of a ring, published, read after an Acquire load of `head`, and
-    /// nothing writes it meanwhile. `dst` is valid for writes of `len` bytes and isn't in the ring.
+    /// `src` points to `len` published bytes protected from writes for this call.
+    /// An acquire load of the producer's head must precede the read. `dst`
+    /// must be writable for `len` bytes and outside the ring.
     #[inline]
     unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) {
         // SAFETY: the caller's.
         unsafe { ptr::copy_nonoverlapping(src, dst, len) };
     }
 
-    /// Before the consumer releases the run of `len` bytes at `src`, which it read some other
-    /// way than with [`copy`](Self::copy): popped, or in place through a `ReadChunk`. Once
-    /// released, they're the producer's to overwrite.
+    /// Runs before a pop or chunk commit returns space to the producer.
+    /// Defaults to no action. Slice pops use [`copy`](Self::copy) instead.
     ///
     /// # Safety
-    /// `src..src + len` is a run of a ring, published, and the consumer holds it until the
-    /// release.
+    /// `src` points to `len` contiguous, published bytes in one channel.
+    /// The consumer must retain them for the duration of this call.
     #[inline]
     unsafe fn before_release(_src: *const u8, _len: usize) {}
 }
 
-/// The default: copies with [`nt::load_bytes`], the way measured best on each target to keep
-/// what the consumer reads out of its caches. On aarch64, a `PRFM PLDL1STRM` before each cache
-/// line's plain loads, as [`PrefetchNt`]. On x86_64, plain loads, then a `CLFLUSHOPT` of each
-/// 64-byte line read to its end where the CPU has it, much as [`FlushAfter`], which flushes
-/// whole ring lines. Elsewhere plain loads, as [`Memcpy`]. Pops and chunks get nothing more.
+/// Default slice copy via [`nt::load_bytes`]: streaming prefetch on AArch64,
+/// post-copy eviction on x86-64 with `CLFLUSHOPT`, plain copies elsewhere.
+/// Single-element pops and chunk commits perform no cache maintenance.
 pub struct Auto;
 
 impl ConsumerPolicy for Auto {
@@ -79,18 +68,13 @@ impl ConsumerPolicy for Auto {
     }
 }
 
-/// Plain loads, with `copy_from_slice`'s memcpy, and nothing more: what the consumer reads
-/// stays in its caches until something evicts it. The baseline the others are measured
-/// against.
+/// Plain memory copies without explicit prefetch or eviction.
 pub struct Memcpy;
 
 impl ConsumerPolicy for Memcpy {}
 
-/// Each cache line of a copy: [`nt::prefetch_nt`] of it, then its plain loads right after. The
-/// hint says the line is read once, so the CPU can fetch it with little pollution of the
-/// caches. On aarch64 `PRFM PLDL1STRM`, which on Apple's M4 made the producer on another core
-/// about a fifth faster. On x86_64 `PREFETCHNTA`, which measured no different from plain loads.
-/// Nothing elsewhere.
+/// Issues a [streaming prefetch](nt::prefetch_nt) before copying each
+/// 64-byte source line with ordinary loads, including partial lines.
 pub struct PrefetchNt;
 
 impl ConsumerPolicy for PrefetchNt {
@@ -101,12 +85,9 @@ impl ConsumerPolicy for PrefetchNt {
     }
 }
 
-/// Each whole cache line of a copy: non-temporal loads with [`nt::load_line_nt`], then plain
-/// stores. The pieces of lines at a run's ends take plain loads, since a whole line there would
-/// reach past the run. On aarch64 `LDNP`, which on Apple's M4 measured no different from plain
-/// loads. On x86_64 `MOVNTDQA` in builds with SSE4.1, which on ordinary memory loads as a plain
-/// load does, else plain loads. Plain loads elsewhere. `LDNP` needs the Acquire load of `head`
-/// that every read follows.
+/// Uses [`nt::load_line_nt`] for aligned 64-byte blocks and ordinary loads
+/// for partial blocks. On x86-64, `MOVNTDQA` on normal write-back memory
+/// behaves like an ordinary load.
 pub struct NtLoad;
 
 impl ConsumerPolicy for NtLoad {
@@ -117,10 +98,8 @@ impl ConsumerPolicy for NtLoad {
     }
 }
 
-/// Plain loads, with the flushes trailing the copy by 4 ring lines, 512 bytes, as far as the
-/// research benchmark's 8 cache lines: each flush comes well after its line's loads, not right on
-/// them. The lines left when the copy ends are flushed after it. A flushing policy, as
-/// [`ConsumerPolicy`] describes.
+/// Evicts source lines 512 bytes behind the copy, then evicts any remaining
+/// completed lines. For single pops and chunk commits, behaves like [`FlushAfter`].
 pub struct FlushLagged;
 
 impl ConsumerPolicy for FlushLagged {
@@ -153,9 +132,8 @@ impl ConsumerPolicy for FlushLagged {
     }
 }
 
-/// The whole run copied as [`Memcpy`] does, then a flush of every ring line it read to its end:
-/// the flushes come after every load, so the copy needs no lines of its own. A flushing policy,
-/// as [`ConsumerPolicy`] describes.
+/// Copies each contiguous range with [`Memcpy`], then evicts completed
+/// 128-byte source lines. Also evicts completed lines on pop and chunk commit.
 pub struct FlushAfter;
 
 impl ConsumerPolicy for FlushAfter {
@@ -219,13 +197,8 @@ impl Loads for NonTemporal {
     }
 }
 
-/// Copies the run of `len` bytes at `src` to `dst` with `L`'s loads, in pieces that don't cross a
-/// cache line: the bytes before `src`'s first line boundary, whole lines, then the rest. Right
-/// after the piece that reads a ring line to its end, hands the line's start to `read_to_end`.
-///
-/// The pieces follow `src`'s lines, not 64-byte steps from `src`, as `nt::load_bytes` does on
-/// aarch64: each hint comes before any load of its line, and only whole lines take whole-line
-/// loads.
+/// Splits the copy at aligned source boundaries so each prefetch precedes
+/// the first load from its line. Reports each completed 128-byte ring line.
 ///
 /// # Safety
 /// As [`ConsumerPolicy::copy`].
@@ -272,8 +245,7 @@ unsafe fn copy_run<L: Loads>(
     }
 }
 
-/// Flushes every ring line the run reaches the end of, where the CPU can flush: what the flushing
-/// policies do before releasing a run they didn't copy, and [`FlushAfter`] after its copy.
+/// Evicts completed ring lines when cache maintenance is available.
 ///
 /// # Safety
 /// `src..src + len` is a run of a ring.

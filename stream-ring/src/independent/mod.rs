@@ -6,48 +6,48 @@ use core::marker::PhantomData;
 use core::slice;
 use std::sync::Arc;
 
-use crate::line::{LINE_BYTES, elem_bytes, line_of};
+use crate::line::{LINE_BYTES, elem_bytes, tiles_line};
 use crate::ring::{self, RingPtr, elements};
 
 pub use crate::ring::RawChannel;
 
-/// Makes the two ends of a set of channels, each a ring with its own capacity and cursors.
+/// Creates a [`Producer`] and a [`Consumer`] for independently sized channels of `T`.
 ///
-/// Neither end publishes on its own: the producer's pushes reach the consumer at
-/// [`Producer::release`] or [`Producer::flush`], and the consumer's pops free room for the
-/// producer at [`Consumer::release`]. Both ends load the other's cursor of a channel only when what
-/// they last loaded isn't enough.
+/// `T` must have a nonzero size, an alignment of at most 128 bytes, and no
+/// padding or uninitialized bytes.
 ///
-/// `T` must have no padding: every byte of it initialized, as in `f32`, `[f32; 8]` or a
-/// `#[repr(C)]` struct of such fields with no gaps. Lines of elements go to the ring through
-/// vector registers, and a padding byte, uninitialized, in a vector value is undefined behaviour.
-/// The compiler can't check this.
+/// ```
+/// use stream_ring::independent::StreamRing;
+///
+/// let (producer, consumer) = StreamRing::<u32>::new(&[64, 1024]);
+/// assert_eq!(producer.channel_count(), 2);
+/// assert_eq!(consumer.capacity(1), 1024);
+/// ```
 pub struct StreamRing<T: Copy>(PhantomData<T>);
 
 impl<T: Copy> StreamRing<T> {
-    /// One channel for each of `capacities`, holding at least that many elements: its bytes are
-    /// rounded up to a power of two.
+    /// Creates one empty channel per entry in `capacities`.
+    ///
+    /// Each entry specifies a minimum number of elements. The allocation rounds
+    /// up to a power of two in bytes. An empty slice creates zero channels.
     ///
     /// # Panics
-    /// When a channel would take a line (128 bytes) or less. Up to a line less one byte stays
-    /// staged until a [`flush`](Producer::flush), holding room the consumer can't free: in a ring
-    /// of one line, pushes published with [`release`](Producer::release) alone would stall.
+    /// Panics if any requested channel occupies 128 bytes or less, or its size overflows.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(capacities: &[usize]) -> (Producer<T>, Consumer<T>) {
         Self::split(Self::shared(capacities))
     }
 
-    /// Like [`new`](Self::new), and first writes `fill` to every slot of every channel, so the
-    /// producer never faults a page in. The channels are still empty: nothing is pushed.
+    /// Like [`new`](Self::new), but writes `fill` to every slot during construction.
+    /// The channels start empty.
     ///
-    /// Each slot holds `fill` until the producer overwrites it, so the whole ring a
-    /// [`RawChannel`] points at is initialized, not only its chunk. The stores are non-temporal:
-    /// the rings don't end up in the cache. `T` must be a power of two in size, as for
-    /// [`ReadChunk::as_raw`]: other elements have no fixed slots in the ring.
+    /// This moves first-touch page faults to construction and initializes the
+    /// entire allocation behind each [`RawChannel`]. Requires a power-of-two
+    /// element size.
     pub fn new_prefaulted(capacities: &[usize], fill: T) -> (Producer<T>, Consumer<T>) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let mut shared = Self::shared(capacities);
-        shared.fill(&line_of(fill));
+        shared.fill(fill);
         Self::split(shared)
     }
 
@@ -80,40 +80,51 @@ impl<T: Copy> StreamRing<T> {
     }
 }
 
-/// The writing end. Pushes stay with the producer until [`release`](Self::release) or
-/// [`flush`](Self::flush). Dropping it flushes.
-///
-/// A push or write that doesn't fit releases, so the consumer can free the room it needs, and
-/// flushes the channel's staged bytes too if it wouldn't fit even once the consumer drained the
-/// channel: they hold room nothing else frees.
+/// Writes to individual channels for a single [`Consumer`], using non-temporal
+/// stores for full lines on supported targets.
 pub struct Producer<T: Copy> {
     raw: raw_producer::Producer,
-    _t: PhantomData<T>,
+    // Invariant in `T`: a `Producer<&'static str>` that could pass for a `Producer<&'a str>` would
+    // take a `&'a str` that the consumer pops as `&'static`.
+    _t: PhantomData<(T, fn(T))>,
 }
 
 impl<T: Copy> Producer<T> {
     const ELEM_BYTES: u64 = elem_bytes::<T>();
 
-    /// Pushes `value` to `channel`. False, pushing nothing, when it doesn't fit.
+    /// Appends `value` to `channel`. Returns `false` if the channel is full.
+    ///
+    /// Success does not publish the value. Call [`release`](Self::release)
+    /// to publish complete lines or [`flush`](Self::flush) to include staged data.
+    ///
+    /// A push or write that fails for lack of space publishes earlier data
+    /// so the consumer can make room.
     #[inline]
     pub fn push(&mut self, channel: usize, value: T) -> bool {
-        if const { Self::ELEM_BYTES.is_power_of_two() } {
-            // SAFETY: a power of two, at most a line (checked by `elem_bytes`).
+        // A `const` condition, so `T` only ever compiles to one of the two.
+        if const { tiles_line::<T>() } {
+            // SAFETY: a power of two, at most a line.
             unsafe { self.raw.push_single(channel, value) }
         } else {
             self.push_entire_slice(channel, slice::from_ref(&value))
         }
     }
 
-    /// Pushes all of `input` to `channel`. False, pushing nothing, when it doesn't all fit.
+    /// Appends all of `input` to `channel`, or returns `false` and appends nothing.
+    ///
+    /// Success does not make the data visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication and full-channel behavior.
     #[inline]
     pub fn push_entire_slice(&mut self, channel: usize, input: &[T]) -> bool {
         // SAFETY: `input` has `input.len()` elements.
         unsafe { self.raw.push(channel, input.as_ptr(), input.len()) }
     }
 
-    /// Pushes the front of `input` that fits to `channel`, and returns how many elements. When
-    /// none fits, it fails as a push does.
+    /// Appends the longest prefix of `input` that fits in `channel`.
+    /// Returns the number of elements appended.
+    ///
+    /// Appended elements are not automatically visible to the [`Consumer`].
+    /// See [`push`](Self::push) for publication details.
     #[inline]
     pub fn push_partial_slice(&mut self, channel: usize, input: &[T]) -> usize {
         let room = self.raw.room_for(channel, size_of_val(input) as u64);
@@ -122,31 +133,30 @@ impl<T: Copy> Producer<T> {
             let pushed = self.push_entire_slice(channel, &input[..count]);
             debug_assert!(pushed);
         } else if !input.is_empty() {
-            self.raw.failed(channel, Self::ELEM_BYTES);
+            self.raw.failed::<T>(channel, Self::ELEM_BYTES);
         }
         count
     }
 
-    /// Reserves room for `len` elements in `channel` and hands an [`Appender`] to `fill`, which
-    /// appends them, in segments, without a buffer between: each element goes straight to the
-    /// staging line, and each whole line from there to the ring with non-temporal stores. Returns
-    /// false, calling nothing, when they don't fit.
+    /// Generates up to `len` elements directly into `channel`.
+    /// Returns `false` without calling `fill` if `len` won't fit.
+    /// See [`push`](Self::push) for publication details.
     ///
-    /// `len` is the most `fill` may append; it may append fewer. `T` must be a power of two in
-    /// size, so an element never crosses a line. As with pushes, a [`release`](Self::release)
-    /// publishes the lines written so far: the consumer may see the front of a write before the
-    /// rest. If `fill` panics, the write is undone: what the consumer could see of it stays
-    /// unpublished, and later pushes take its place.
+    /// Unused space remains free. If `fill` unwinds, only elements appended
+    /// by this call are discarded.
+    /// Requires a power-of-two size for `T`, at most 128 bytes.
     ///
     /// ```
     /// use stream_ring::independent::StreamRing;
     ///
-    /// let (mut producer, _consumer) = StreamRing::<f32>::new(&[64]);
-    /// let (re, im) = ([1.0f64, 2.0], [3.0f64, 4.0]);
-    /// assert!(producer.write(0, 4, |w| {
-    ///     w.append_map(&re, |&v| v as f32);
-    ///     w.append_map(&im, |&v| v as f32);
+    /// let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64]);
+    /// let values = [3u16, 5, 8];
+    /// assert!(producer.write(0, values.len() + 1, |w| {
+    ///     w.append_with(1, |_| values.len() as u32); // Length prefix.
+    ///     w.append_map(&values, |&v| u32::from(v));
     /// }));
+    /// producer.flush();
+    /// assert_eq!(consumer.pop(0), Some(3));
     /// ```
     #[inline]
     pub fn write(
@@ -155,9 +165,13 @@ impl<T: Copy> Producer<T> {
         len: usize,
         fill: impl FnOnce(&mut Appender<'_, T>),
     ) -> bool {
-        const { assert!(Self::ELEM_BYTES.is_power_of_two()) };
-        // SAFETY: a power of two, at most a line (checked by `elem_bytes`), and the `Appender`
-        // appends `T`s, at most `len`.
+        const {
+            assert!(
+                tiles_line::<T>(),
+                "`write` takes elements of a power-of-two size, at most 128 bytes"
+            )
+        };
+        // SAFETY: a power of two, at most a line, and the `Appender` appends `T`s, at most `len`.
         unsafe {
             self.raw.write::<T>(channel, len, |channel| {
                 fill(&mut Appender {
@@ -169,32 +183,84 @@ impl<T: Copy> Producer<T> {
         }
     }
 
-    /// Makes what was pushed to the channels visible to the consumer, behind a single fence.
+    /// Makes complete elements already written to each ring visible to the [`Consumer`].
+    /// The producer may stall until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
     ///
-    /// Bytes that start a new line stay staged with the producer: the consumer sees them once
-    /// later pushes fill the line, or at [`flush`](Self::flush). After a flush has made part of a
-    /// line visible, pushes into the rest of that line are published as they come.
+    /// The producer stages partial 128-byte lines per channel. If any part of an element is still staged,
+    /// `release` skips that element, so the consumer may see only a prefix of a push or write.
+    /// To make **all** pushed elements visible now, call [`flush`](Self::flush).
+    ///
+    /// ```
+    /// # use stream_ring::independent::StreamRing;
+    /// let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64]);
+    /// assert!(producer.push_entire_slice(0, &[7; 33])); // One full line plus one u32.
+    /// producer.release(); // May stall on the preceding stores.
+    ///
+    /// for _ in 0..32 {
+    ///     assert_eq!(consumer.pop(0), Some(7));
+    /// }
+    /// assert_eq!(consumer.pop(0), None); // The last value is still staged.
+    ///
+    /// producer.flush();
+    /// assert_eq!(consumer.pop(0), Some(7));
+    /// ```
+    ///
+    /// # Hiding store latency
+    ///
+    /// Publication uses one store fence, then updates each changed channel separately.
+    /// Immediately after a push, the fence can stall the producer for tens to hundreds of cycles.
+    /// To hide this latency, do useful work between the push and `release`:
+    ///
+    /// ```
+    /// # use stream_ring::independent::StreamRing;
+    /// # let (mut producer, _consumer) = StreamRing::<u32>::new(&[64]);
+    /// assert!(producer.push_entire_slice(0, &[7; 64]));
+    /// // Prepare the next batch while the stores complete.
+    /// producer.release();
+    /// ```
+    ///
+    /// If the consumer can tolerate a delay of one batch, publish at the start of the next iteration instead:
+    ///
+    /// ```
+    /// # use stream_ring::independent::StreamRing;
+    /// # let (mut producer, _consumer) = StreamRing::<u32>::new(&[256]);
+    /// for batch in [[1; 64], [2; 64]] {
+    ///     producer.release(); // Publish the previous batch.
+    ///     assert!(producer.push_entire_slice(0, &batch));
+    ///     // Do independent work before the next fence.
+    /// }
+    /// producer.flush(); // Publish the final batch.
+    /// ```
     pub fn release(&mut self) {
         self.raw.release();
     }
 
-    /// [`release`](Self::release), after writing every channel's staged bytes to its ring with
-    /// plain stores. The next push to a channel completes its line with plain stores too.
+    /// Makes **all** pushed elements visible to the [`Consumer`], including those [`release`](Self::release)
+    /// leaves staged. Dropping the producer also flushes it.
+    ///
+    /// Like `release`, `flush` can stall the producer until earlier non-temporal stores become globally visible.
+    /// See [Hiding store latency](#hiding-store-latency).
+    ///
+    /// The producer uses ordinary stores for staged bytes and for subsequent writes to the rest of each partial line.
+    /// Flushing after every push can be slower than using a conventional SPSC ring.
+    /// Prefer [`release`](Self::release) when the consumer can tolerate delayed visibility.
     pub fn flush(&mut self) {
         self.raw.flush();
     }
 
-    /// Elements `channel` can take now. Loads its tail.
+    /// Returns how many more elements `channel` can accept. Staged data counts as used.
     pub fn slots(&self, channel: usize) -> usize {
         (self.raw.free(channel) / Self::ELEM_BYTES) as usize
     }
 
-    /// Whether `channel` can take no element now. Loads its tail.
+    /// Returns `true` if `channel` has no room for another element.
     pub fn is_full(&self, channel: usize) -> bool {
         self.slots(channel) == 0
     }
 
-    /// Elements `channel` holds when full.
+    /// Returns the capacity of `channel` in whole elements. It can exceed the
+    /// requested count because allocation rounds up to a power of two in bytes.
     pub fn capacity(&self, channel: usize) -> usize {
         (self.raw.capacity(channel) / Self::ELEM_BYTES) as usize
     }
@@ -204,14 +270,13 @@ impl<T: Copy> Producer<T> {
         self.raw.channel_count()
     }
 
-    /// Whether the consumer was dropped.
+    /// Returns `true` if the consumer has been dropped.
     pub fn is_abandoned(&self) -> bool {
         self.raw.is_abandoned()
     }
 }
 
-/// Appends the elements a [`Producer::write`] reserved in its channel, in order, a segment per
-/// call.
+/// Builds a single [`Producer::write`] from successive segments.
 pub struct Appender<'a, T: Copy> {
     channel: &'a mut raw_producer::Channel,
     left: usize,
@@ -219,7 +284,7 @@ pub struct Appender<'a, T: Copy> {
 }
 
 impl<T: Copy> Appender<'_, T> {
-    /// Appends `n` elements, element `i` from `f(i)`, `i` counting from 0 in this segment.
+    /// Appends `f(i)` for each index in `0..n`. Each call starts at index zero.
     ///
     /// # Panics
     /// If `n` is more than [`left`](Self::left).
@@ -231,7 +296,7 @@ impl<T: Copy> Appender<'_, T> {
         unsafe { self.channel.append(n, f) }
     }
 
-    /// Appends an element made by `f` from each of `src`, in order.
+    /// Appends `f(value)` for each value in `src`, in order.
     ///
     /// # Panics
     /// If `src` is longer than [`left`](Self::left).
@@ -241,14 +306,15 @@ impl<T: Copy> Appender<'_, T> {
         self.append_with(src.len(), |i| f(unsafe { src.get_unchecked(i) }))
     }
 
-    /// Elements the write still has room for.
+    /// Returns how many more elements this write can append.
     #[inline]
     pub fn left(&self) -> usize {
         self.left
     }
 }
 
-/// The reading end. Pops free room for the producer at [`release`](Self::release).
+/// Reads each channel in FIFO order. Call [`release`](Self::release) after
+/// a batch of reads to let the producer reuse the space.
 pub struct Consumer<T: Copy> {
     raw: raw_consumer::Consumer,
     _t: PhantomData<T>,
@@ -257,14 +323,14 @@ pub struct Consumer<T: Copy> {
 impl<T: Copy> Consumer<T> {
     const ELEM_BYTES: u64 = elem_bytes::<T>();
 
-    /// Pops the oldest element of `channel`, if there is one.
+    /// Removes the oldest published element of `channel`, or returns `None` if empty.
     pub fn pop(&mut self, channel: usize) -> Option<T> {
         let value = self.peek(channel)?;
         self.raw.advance(channel, Self::ELEM_BYTES);
         Some(value)
     }
 
-    /// The oldest element of `channel`, if there is one, left in place.
+    /// Returns the next element of `channel` without removing it, or `None` if empty.
     pub fn peek(&mut self, channel: usize) -> Option<T> {
         let view = self.raw.view(channel, Self::ELEM_BYTES);
         if view.available < Self::ELEM_BYTES {
@@ -274,7 +340,8 @@ impl<T: Copy> Consumer<T> {
         Some(unsafe { ring::read_element(&view.ring, view.tail) })
     }
 
-    /// Fills `output` from `channel`. False, popping nothing, when `channel` holds fewer elements.
+    /// Fills `output` with the next elements of `channel`. If too few are
+    /// available, returns `false` without changing `output` or consuming data.
     pub fn pop_entire_slice(&mut self, channel: usize, output: &mut [T]) -> bool {
         let bytes = size_of_val(output) as u64;
         let view = self.raw.view(channel, bytes);
@@ -285,7 +352,8 @@ impl<T: Copy> Consumer<T> {
         true
     }
 
-    /// Pops what `channel` holds into the front of `output`, and returns how many elements.
+    /// Pops up to `output.len()` elements from `channel`. Returns the number
+    /// copied into the start of `output`, leaving the rest unchanged.
     pub fn pop_partial_slice(&mut self, channel: usize, output: &mut [T]) -> usize {
         let view = self.raw.view(channel, size_of_val(output) as u64);
         let count = output
@@ -295,7 +363,21 @@ impl<T: Copy> Consumer<T> {
         count
     }
 
-    /// The oldest `n` elements of `channel`, read in place, if it holds that many.
+    /// Borrows the next `n` elements of `channel`, or returns `None` if fewer
+    /// are available. Dropping the chunk without committing consumes nothing.
+    ///
+    /// ```
+    /// # use stream_ring::independent::StreamRing;
+    /// let (mut producer, mut consumer) = StreamRing::<u32>::new(&[64]);
+    /// assert!(producer.push_entire_slice(0, &[2, 3, 5]));
+    /// producer.flush();
+    ///
+    /// let chunk = consumer.read_chunk(0, 3).unwrap();
+    /// let (first, second) = chunk.as_slices();
+    /// assert_eq!(first.iter().chain(second).sum::<u32>(), 10);
+    /// chunk.commit_all();
+    /// consumer.release();
+    /// ```
     pub fn read_chunk(&mut self, channel: usize, n: usize) -> Option<ReadChunk<'_, T>> {
         let bytes = (n as u64).saturating_mul(Self::ELEM_BYTES);
         let view = self.raw.view(channel, bytes);
@@ -311,22 +393,24 @@ impl<T: Copy> Consumer<T> {
         })
     }
 
-    /// Gives the producer back the room of what was popped from every channel.
+    /// Returns space for all pops and chunk commits since the last release,
+    /// across all channels. Until then, only the consumer sees the progress.
     pub fn release(&mut self) {
         self.raw.release();
     }
 
-    /// Elements `channel` holds now. Loads its head.
+    /// Returns the number of published, unread elements in `channel`.
     pub fn slots(&mut self, channel: usize) -> usize {
         (self.raw.refresh(channel) / Self::ELEM_BYTES) as usize
     }
 
-    /// Whether `channel` holds no element now. Loads its head.
+    /// Returns `true` if `channel` has no published elements left to read.
     pub fn is_empty(&mut self, channel: usize) -> bool {
         self.slots(channel) == 0
     }
 
-    /// Elements `channel` holds when full.
+    /// Returns the capacity of `channel` in whole elements. It can exceed the
+    /// requested count because allocation rounds up to a power of two in bytes.
     pub fn capacity(&self, channel: usize) -> usize {
         (self.raw.capacity(channel) / Self::ELEM_BYTES) as usize
     }
@@ -336,7 +420,8 @@ impl<T: Copy> Consumer<T> {
         self.raw.channel_count()
     }
 
-    /// Whether the producer was dropped. Once it is, all it pushed is visible: its drop flushes.
+    /// Returns `true` after the producer has flushed and been dropped.
+    /// Unread elements remain available.
     pub fn is_abandoned(&self) -> bool {
         self.raw.is_abandoned()
     }
@@ -349,8 +434,7 @@ impl<T: Copy> Consumer<T> {
     }
 }
 
-/// The oldest elements of a channel, read in place. Committing them frees their room for the
-/// producer at the next [`Consumer::release`].
+/// A borrowed prefix of one channel. Commit only the elements you want to consume.
 pub struct ReadChunk<'a, T: Copy> {
     consumer: &'a mut Consumer<T>,
     channel: usize,
@@ -360,7 +444,9 @@ pub struct ReadChunk<'a, T: Copy> {
 }
 
 impl<T: Copy> ReadChunk<'_, T> {
-    /// The chunk, split where the ring wraps.
+    /// Returns the elements in read order, split at the end of the ring.
+    /// The second slice is empty unless the chunk wraps.
+    /// Requires a power-of-two element size.
     pub fn as_slices(&self) -> (&[T], &[T]) {
         const { assert!(size_of::<T>().is_power_of_two()) };
         let bytes = self.len as u64 * Consumer::<T>::ELEM_BYTES;
@@ -369,7 +455,8 @@ impl<T: Copy> ReadChunk<'_, T> {
         (elements(first), elements(second))
     }
 
-    /// The chunk as a pointer into the whole ring.
+    /// Returns the ring's base pointer and the chunk's range in elements.
+    /// Requires a power-of-two element size. See [`RawChannel`] for access limits.
     pub fn as_raw(&self) -> RawChannel<'_, T> {
         const { assert!(size_of::<T>().is_power_of_two()) };
         RawChannel::new(&self.ring, self.tail, self.len)
@@ -380,12 +467,16 @@ impl<T: Copy> ReadChunk<'_, T> {
         self.len
     }
 
-    /// Whether the chunk holds no element.
+    /// Returns `true` for a zero-length chunk.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Pops the first `n` elements of the chunk.
+    /// Consumes the first `n` elements. The rest remain available.
+    /// Call [`Consumer::release`] to return the space to the producer.
+    ///
+    /// # Panics
+    /// Panics if `n` exceeds the chunk length.
     pub fn commit(self, n: usize) {
         assert!(n <= self.len, "cannot commit more than the chunk holds");
         self.consumer
@@ -393,7 +484,7 @@ impl<T: Copy> ReadChunk<'_, T> {
             .advance(self.channel, n as u64 * Consumer::<T>::ELEM_BYTES);
     }
 
-    /// Pops the whole chunk.
+    /// Consumes the entire chunk. Call [`Consumer::release`] to return the space.
     pub fn commit_all(self) {
         let len = self.len;
         self.commit(len);
@@ -409,7 +500,14 @@ impl<T: Copy> ReadChunk<'_, T> {
 /// consumer.read_chunk(0, 0).unwrap().as_raw();
 /// ```
 /// ```compile_fail,E0080
-/// stream_ring::independent::StreamRing::<[u8; 256]>::new(&[1]);
+/// let (mut producer, _) = stream_ring::independent::StreamRing::<[u8; 256]>::new(&[1]);
+/// producer.write(0, 0, |_| {});
+/// ```
+/// ```compile_fail,E0080
+/// #[derive(Clone, Copy)]
+/// #[repr(align(256))]
+/// struct Overaligned([u8; 256]);
+/// stream_ring::independent::StreamRing::<Overaligned>::new(&[1]);
 /// ```
 /// ```compile_fail,E0080
 /// stream_ring::independent::StreamRing::<()>::new(&[1]);
@@ -419,3 +517,12 @@ impl<T: Copy> ReadChunk<'_, T> {
 /// ```
 #[cfg(doctest)]
 pub struct RejectedElements;
+
+/// ```compile_fail,E0505
+/// let (mut producer, _consumer) = stream_ring::independent::StreamRing::<&'static str>::new(&[64]);
+/// let text = String::from("freed before the consumer pops it");
+/// producer.push(0, &text);
+/// drop(text);
+/// ```
+#[cfg(doctest)]
+pub struct RejectedLifetimes;

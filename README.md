@@ -1,22 +1,85 @@
-## stream-ring
+# stream-ring
 
-Work in progress.
+Bounded, multichannel ring buffers for a single producer and a single consumer (SPSC),
+using *non-temporal* (streaming) memory operations.
 
-A portable single-producer single-consumer (SPSC) ring buffer for passing data between threads, built for ultra-low latency and high throughput use cases.
+`stream-ring` targets real-time, low-latency, and high-throughput workloads where cache eviction matters.
+It prioritizes producer throughput and latency over consumer and end-to-end latency.
+Neither endpoint allocates during streaming or waits for the other.
 
-### Why another SPSC ring?
+## Why another SPSC ring?
 
-There are many SPSC ring libraries. What sets stream-ring apart is how it reads and writes the ring: with non-temporal loads and stores.
+Consider a real-time audio thread that streams thousands of oscillator signals to a GUI for visualization.
+The GUI reads the stream in bursts at its refresh rate. The audio thread relies on keeping its working set
+in cache, but both writing the stream and reading it can evict data the audio thread needs.
 
-The aim is to keep the streaming itself from evicting the application's hot working set from the cache.
+To reduce cache pollution, `stream-ring` groups writes into 128-byte lines per channel and uses
+non-temporal stores where supported. The trade-off is that the consumer may have to fetch data from DRAM.
 
-### Two kinds of ring
+| Target | Producer stores | Consumer reads |
+|---|---|---|
+| x86-64 | `MOVNTDQ` or `VMOVNTDQ` | Copy, then evict source lines with `CLFLUSHOPT` if available |
+| AArch64 | `STNP` | Streaming prefetch (`PRFM PLDL1STRM`) before ordinary loads |
+| Other | Ordinary stores | Ordinary loads |
 
-The crate offers two, one per module. Both carry several channels, owned by one producer and one consumer.
+`lockstep` also lets you choose a consumer policy at compile time. For example, `lockstep::NtLoad`
+uses `MOVNTDQA` on x86-64 builds with SSE4.1 or `LDNP` on AArch64.
 
-- **`lockstep`**: the channels advance together, with one head and one tail for all of them. Each element holds one value per channel. The channel count is fixed at compile time, and all channels share one capacity. Nothing is published automatically: the producer publishes with `release` or `flush`, and the consumer sees each push, or each `write` of several segments, whole or not at all. The consumer policy, chosen at compile time, decides how the consumer reads the ring and what it leaves of it in the cache.
-- **`independent`**: each channel is a ring of its own, with its own capacity, head and tail, and advances on its own. The channel count and the capacities are chosen at run time. Nothing is published automatically: the producer publishes with `release` or `flush`, and the consumer frees room with `release`.
+## Choosing a ring
 
-In both, elements must have no padding: every byte initialized, as in `f32`, `[f32; 8]` or a `#[repr(C)]` struct with no gaps between fields. Lines go to the ring through vector registers, and an uninitialized padding byte there is undefined behaviour. The compiler can't check it.
+**`lockstep`** — Use for one channel or for channels that advance together, such as stereo audio.
+The channel count is set at compile time. All channels share a capacity and read/write positions.
+Push one slice per channel and pop one value from each channel together:
 
-More on both to come.
+```rust
+use stream_ring::lockstep::StreamRing;
+
+let (mut producer, mut consumer) = StreamRing::<u32, 2>::new(1024);
+assert!(producer.push_entire_slice(&[&[1, 2], &[10, 20]]));
+producer.flush();
+assert_eq!(consumer.pop(), Some([1, 10]));
+assert_eq!(consumer.pop(), Some([2, 20]));
+```
+
+**`independent`** — Use when channels have different rates or capacities. Choose the channel count
+and capacities at run time. Each channel has its own cursors, but one producer `release` publishes
+all changed cursors with a single store fence.
+
+```rust
+use stream_ring::independent::StreamRing;
+
+let (mut producer, mut consumer) = StreamRing::<u32>::new(&[256, 64]);
+for tick in 1..=8 {
+    assert!(producer.push(0, tick));
+    if tick % 4 == 0 {
+        assert!(producer.push(1, tick));
+    }
+}
+producer.flush();
+assert_eq!(consumer.pop(0), Some(1));
+assert_eq!(consumer.pop(1), Some(4));
+assert_eq!(consumer.pop(1), Some(8));
+consumer.release(); // Return space in both channels.
+```
+
+## In practice: 4,096 oscillators in [Fission](https://www.youtube.com/@FissionSynth)
+
+On an Apple M3 Max running macOS, Fission played a sustained note at 96 kHz in 64-sample blocks.
+For each sample, the real-time audio thread streamed a snapshot of all 4,096 oscillator signals.
+The GUI copied the snapshots into mapped GPU memory to draw the oscillator plot.
+
+**Wall time per audio block** (666.7 µs deadline). The increase is relative to each build with the plot off.
+
+| Ring | Percentile | Plot off | Plot on | Increase |
+|---|---|---:|---:|---:|
+| `stream-ring` | p50 | 381.3 µs | 409.8 µs | +28.5 µs (+7.5%) |
+| `rtrb` | p50 | 382.6 µs | 434.2 µs | +51.5 µs (+13.5%) |
+| `stream-ring` | p99.9 | 483.9 µs | 534.5 µs | +50.6 µs (+10.5%) |
+| `rtrb` | p99.9 | 485.1 µs | 606.6 µs | +121.5 µs (+25.0%) |
+
+Both builds used prefaulted rings and the same signal conversion. `stream-ring` (`lockstep`, `fb480a0`)
+published once at the start of each audio block; `rtrb` 0.4.1 published after each sample's snapshot.
+
+Each configuration ran five times for 20 seconds after warm-up. The p50 is the median of the five run medians;
+p99.9 is the nearest-rank percentile across all 150,000 blocks per configuration. Neither build missed a deadline.
+

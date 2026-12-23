@@ -1,4 +1,4 @@
-use std::{hint, thread};
+use std::{array, hint, thread};
 
 use stream_ring::lockstep::StreamRing;
 
@@ -25,6 +25,40 @@ fn line_sized_elements() {
     let (first, second) = chunk.as_slices(0);
     assert_eq!(first, [[3; 16], [4; 16]]);
     assert_eq!(second, [[5; 16], [6; 16]]);
+}
+
+// Any power-of-two size sits at multiples of itself, so its chunks are read in place.
+#[test]
+fn elements_larger_than_a_line() {
+    let (mut producer, mut consumer) = StreamRing::<[u64; 32], 2>::new(4);
+    assert_eq!(producer.capacity(), 4);
+    let pair = |i: u64| [[i; 32], [10 * i; 32]];
+
+    // Whole lines each, so nothing is ever staged: a release publishes every push.
+    assert!(producer.push(pair(1)));
+    assert_eq!(consumer.slots(), 0);
+    producer.release();
+    assert_eq!(consumer.slots(), 1);
+    for i in 2..=4 {
+        assert!(producer.push(pair(i)));
+    }
+    assert!(!producer.push(pair(5)));
+    assert_eq!(consumer.pop(), Some(pair(1)));
+    assert_eq!(consumer.pop(), Some(pair(2)));
+    assert!(producer.push(pair(5)));
+    producer.release();
+
+    let chunk = consumer.read_chunk(3).unwrap();
+    let (first, second) = chunk.as_slices(1);
+    assert_eq!(first, [[30; 32], [40; 32]]);
+    assert_eq!(second, [[50; 32]]);
+}
+
+// A ring takes one element at least, however large.
+#[test]
+fn smallest_ring_holds_an_element() {
+    assert_eq!(StreamRing::<[u8; 300], 1>::new(0).0.capacity(), 1);
+    assert_eq!(StreamRing::<[u8; 512], 1>::new(0).0.capacity(), 1);
 }
 
 #[test]
@@ -76,11 +110,11 @@ fn odd_sized_elements() {
     let (mut producer, mut consumer) = StreamRing::<Sample, 1>::new(10);
     assert_eq!(producer.capacity(), 18);
 
-    // 3 samples take 168 bytes. The first 128-byte line is in the ring, holding 2 whole samples,
-    // but a release publishes whole pushes only: none of these.
+    // 3 samples take 168 bytes. The first 128-byte line is in the ring: 2 whole samples, and the
+    // front of the third, which waits for its staged rest.
     assert!(producer.push_entire_slice(&[&samples[..3]]));
     producer.release();
-    assert_eq!(consumer.slots(), 0);
+    assert_eq!(consumer.slots(), 2);
     producer.flush();
     assert_eq!(consumer.slots(), 3);
     for sample in &samples[..3] {
@@ -112,11 +146,10 @@ fn partial_visibility() {
     producer.release();
     assert_eq!(consumer.slots(), 7);
 
-    // Up to the line end goes to the ring, the rest is staged: the push isn't whole in the ring,
-    // so a release publishes none of it.
+    // Up to the line end goes to the ring, and a release publishes it. The rest is staged.
     assert!(producer.push_entire_slice(&[&input[7..40]]));
     producer.release();
-    assert_eq!(consumer.slots(), 7);
+    assert_eq!(consumer.slots(), 32);
     producer.flush();
     assert_eq!(consumer.slots(), 40);
 
@@ -187,12 +220,12 @@ fn staged_elements_take_room() {
     assert!(!producer.push_entire_slice(&[&[0; 32]]));
     assert_eq!((producer.slots(), consumer.slots()), (12, 20));
 
-    // The push finishes the flushed line in the ring, and stages the rest: not whole in the ring,
-    // so not released.
+    // The push finishes the flushed line in the ring, which a release publishes, and stages the
+    // rest.
     consumer.read_chunk(20).unwrap().commit_all();
     assert!(producer.push_entire_slice(&[&[0; 32]]));
     producer.release();
-    assert_eq!((producer.slots(), consumer.slots()), (0, 0));
+    assert_eq!((producer.slots(), consumer.slots()), (0, 12));
 }
 
 // A push that fails while the consumer can free the room by popping what it sees leaves the staged
@@ -246,10 +279,10 @@ fn single_push_publishes_what_blocks_it_po2() {
     assert!(producer.push([32]));
 }
 
-// A failed push releases what is whole in the ring, and leaves the staged elements staged when
-// the consumer doesn't need them to free the room.
+// A failed push releases what is in the ring, and leaves the staged elements staged when the
+// consumer doesn't need them to free the room.
 #[test]
-fn failed_push_releases_whole_pushes() {
+fn failed_push_releases_what_is_in_the_ring() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
     assert!(producer.push_entire_slice(&[&(0..32).collect::<Vec<_>>()]));
     assert!(producer.push_entire_slice(&[&(32..52).collect::<Vec<_>>()]));
@@ -264,17 +297,36 @@ fn failed_push_releases_whole_pushes() {
     assert!(producer.push_entire_slice(&[&[52; 13]]));
 }
 
-// A failed push flushes when the consumer couldn't free the room with what a release gives it:
-// here the push still staged is the only one, and none of it can be released.
+// The same with one push partly in the ring: the consumer can free the room with its first line, so
+// the rest of it stays staged.
 #[test]
-fn failed_push_flushes_a_push_not_whole_in_the_ring() {
+fn failed_push_releases_the_front_of_a_push() {
     let (mut producer, mut consumer) = StreamRing::<u32, 1>::new(64);
     assert!(producer.push_entire_slice(&[&(0..52).collect::<Vec<_>>()]));
-    producer.release();
     assert_eq!((producer.slots(), consumer.slots()), (12, 0));
 
     assert!(!producer.push_entire_slice(&[&[52; 13]]));
-    assert_eq!((producer.slots(), consumer.slots()), (12, 52));
+    assert_eq!((producer.slots(), consumer.slots()), (12, 32));
+}
+
+// A failed push flushes when the consumer couldn't free the room with what a release gives it. The
+// 12-byte element that crosses the line end counts with the staged ones: the consumer pops 10 of the
+// 15, which leaves room for 16 of the ring's 21, not for 17.
+#[test]
+fn failed_push_flushes_when_a_split_element_takes_its_room() {
+    for (wanted, seen) in [(16, 10), (17, 15)] {
+        let (mut producer, mut consumer) = StreamRing::<[u32; 3], 1>::new(21);
+        assert_eq!(producer.capacity(), 21);
+        assert!(producer.push_entire_slice(&[&[[7; 3]; 15]]));
+        producer.release();
+        assert_eq!((producer.slots(), consumer.slots()), (6, 10));
+
+        assert!(!producer.push_entire_slice(&[&vec![[8; 3]; wanted]]));
+        assert_eq!((producer.slots(), consumer.slots()), (6, seen));
+
+        consumer.read_chunk(seen).unwrap().commit_all();
+        assert!(producer.push_entire_slice(&[&vec![[8; 3]; wanted]]));
+    }
 }
 
 #[test]
@@ -372,4 +424,63 @@ fn empty_slices() {
     assert!(consumer.pop_entire_slice(&mut [&mut [], &mut []]));
     assert_eq!(consumer.pop_partial_slice(&mut [&mut [], &mut []]), 0);
     assert_eq!((producer.slots(), consumer.slots()), (32, 0));
+}
+
+// Element `i` of a stream whose bytes depend on their place in it, so one lost, repeated or moved
+// shows.
+fn nth_bytes<const K: usize>(i: usize) -> [u8; K] {
+    array::from_fn(|byte| ((i * K + byte) % 251) as u8)
+}
+
+// Odd sizes in bytes: elements start at any offset in a line, span several, and straddle the ring
+// end anywhere. The second channel runs a few elements ahead of the first.
+#[test]
+fn irregular_elements_larger_than_a_line() {
+    fn check<const K: usize>(capacity: usize) {
+        let (mut producer, mut consumer) = StreamRing::<[u8; K], 2>::new(capacity);
+        let capacity = producer.capacity();
+        let mut output = [vec![[0; K]; capacity], vec![[0; K]; capacity]];
+        let (mut sent, mut received) = (0, 0);
+        for round in 0..1000 {
+            let len = 1 + round % capacity;
+            let input: [Vec<[u8; K]>; 2] =
+                [0, 7].map(|ahead| (sent..sent + len).map(|i| nth_bytes(i + ahead)).collect());
+            let mut push = || match len {
+                1 => producer.push([input[0][0], input[1][0]]),
+                _ => producer.push_entire_slice(&[&input[0], &input[1]]),
+            };
+            if !push() {
+                let [a, b] = &mut output;
+                let n = consumer.pop_partial_slice(&mut [a, b]);
+                for (a, b) in a[..n].iter().zip(&b[..n]) {
+                    assert_eq!([*a, *b], [nth_bytes(received), nth_bytes(received + 7)]);
+                    received += 1;
+                }
+                assert!(push(), "{K} bytes, {len} after {sent}, {received} popped");
+            }
+            sent += len;
+            match round % 11 {
+                0 => producer.flush(),
+                3 | 6 => producer.release(),
+                _ => {}
+            }
+            if round % 4 == 0
+                && let Some(value) = consumer.pop()
+            {
+                assert_eq!(value, [nth_bytes(received), nth_bytes(received + 7)]);
+                received += 1;
+            }
+        }
+        drop(producer);
+        while let Some(value) = consumer.pop() {
+            assert_eq!(value, [nth_bytes(received), nth_bytes(received + 7)]);
+            received += 1;
+        }
+        assert_eq!(received, sent);
+    }
+    check::<129>(1);
+    check::<131>(3);
+    check::<257>(1);
+    check::<333>(5);
+    check::<1021>(2);
 }

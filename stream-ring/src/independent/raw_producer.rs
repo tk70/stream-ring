@@ -32,8 +32,7 @@ pub(crate) struct Channel {
 const _: () = assert!(size_of::<Channel>() == 2 * LINE_BYTES as usize);
 
 impl Channel {
-    /// Bytes the channel can take, at least `wanted` if it can. Loads the tail only when the
-    /// cached one leaves less than `wanted`.
+    /// Lower bound on free bytes. Refresh the tail only if `wanted` might not fit.
     #[inline]
     fn room_for(&mut self, wanted: u64) -> u64 {
         let capacity = self.ring.capacity();
@@ -50,7 +49,8 @@ impl Channel {
     /// Appends `n` elements, element `i` from `f(i)`.
     ///
     /// # SAFETY
-    /// Inside [`Producer::write`]'s `fill`, with `T` of its, and `n` at most what it has left.
+    /// Call only inside [`Producer::write`] with the reserved type and
+    /// at most the remaining element count.
     #[inline(always)]
     pub(crate) unsafe fn append<T: Copy>(&mut self, n: usize, mut f: impl FnMut(usize) -> T) {
         // SAFETY: the caller's. The producer keeps the ring alive.
@@ -84,8 +84,7 @@ impl Producer {
         }
     }
 
-    /// Bytes `channel` can take, at least `wanted` if it can. Loads its tail only when the cached
-    /// one leaves less than `wanted`.
+    /// Returns a lower bound on free bytes, refreshing the tail if needed.
     #[inline]
     pub(crate) fn room_for(&mut self, channel: usize, wanted: u64) -> u64 {
         self.channels[channel].room_for(wanted)
@@ -99,7 +98,7 @@ impl Producer {
         let byte_len = (len * size_of::<T>()) as u64;
         if ch.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(channel, byte_len);
+            self.failed::<T>(channel, byte_len);
             return false;
         }
         // SAFETY: the caller's `len`, and the room checked above. `shared` keeps the ring alive.
@@ -118,9 +117,8 @@ impl Producer {
         true
     }
 
-    /// Reserves room for `len` elements of `T` in `channel`, then hands the channel to `fill`,
-    /// which appends at most that many. False, calling nothing, when they don't fit. If `fill`
-    /// panics, the write is undone: the channel's stream ends where it started.
+    /// Reserves `len` elements before calling `fill`. Rolls back all appends
+    /// on unwind, including any lines already streamed into the ring.
     ///
     /// # SAFETY
     /// `size_of::<T>()` is a power of two, at most `LINE_BYTES`, and `fill` appends `T`s, at most
@@ -141,7 +139,7 @@ impl Producer {
         let ch = &mut channels[channel];
         if ch.room_for(byte_len) < byte_len {
             cold_path();
-            self.failed(channel, byte_len);
+            self.failed::<T>(channel, byte_len);
             return false;
         }
         let written = ch.writer.written();
@@ -171,7 +169,7 @@ impl Producer {
         let ch = &mut self.channels[channel];
         if ch.room_for(size_of::<T>() as u64) < size_of::<T>() as u64 {
             cold_path();
-            self.failed(channel, size_of::<T>() as u64);
+            self.failed::<T>(channel, size_of::<T>() as u64);
             return false;
         }
         // SAFETY: the caller's size, and the room checked above. `shared` keeps the ring alive.
@@ -189,13 +187,17 @@ impl Producer {
         true
     }
 
-    /// After a push of `wanted` bytes to `channel` didn't fit: releases, and flushes the channel's
-    /// staged bytes first if the push couldn't fit even once the consumer drains the channel. A
-    /// push that fits only without them would otherwise fail until the user flushes.
+    /// Publish earlier writes on failure. Simulate a consumer draining them,
+    /// and flush this channel first if a retry of `wanted` bytes still wouldn't fit.
+    ///
+    /// The consumer pops whole `T`s. If `written` ends inside one, that element's
+    /// first bytes keep their room until a flush, as the staged ones do.
     #[inline(never)]
-    pub(crate) fn failed(&mut self, channel: usize, wanted: u64) {
+    pub(crate) fn failed<T>(&mut self, channel: usize, wanted: u64) {
         let ch = &mut self.channels[channel];
-        if ch.writer.room(ch.ring.capacity(), ch.writer.written()) < wanted {
+        let written = ch.writer.written();
+        let drained = written - written % size_of::<T>() as u64;
+        if ch.writer.room(ch.ring.capacity(), drained) < wanted {
             // SAFETY: `shared` keeps the ring alive.
             let staged = unsafe {
                 ch.writer
@@ -209,8 +211,7 @@ impl Producer {
         self.release();
     }
 
-    /// Makes what the channels wrote visible to the consumer, behind a single fence, and only if
-    /// one did. Staged bytes stay with the producer.
+    /// Fence once before publishing changed heads. Skip the fence if no head moved.
     pub(crate) fn release(&mut self) {
         let channels = &self.channels;
         let mut fenced = false;

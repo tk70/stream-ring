@@ -1,11 +1,11 @@
 use core::sync::atomic::AtomicU64;
 
-use crate::line::{CachePadded, Line};
+use crate::line::CachePadded;
 use crate::nt;
 use crate::ring::{Ring, RingPtr};
 
-// Positions are in bytes. `head` can end inside an element, and the consumer reads only the
-// whole elements before it.
+// Both cursors count bytes per channel. `head` can end inside an element, and the consumer reads
+// only the whole elements before it.
 pub(crate) struct Shared<const N: usize> {
     pub(crate) rings: [Ring; N], // all of one length
     pub(crate) head: CachePadded<AtomicU64>,
@@ -22,16 +22,15 @@ impl<const N: usize> Shared<N> {
         }
     }
 
-    /// Where the rings are, for an end to keep.
+    /// Returns one base pointer and wrap mask per channel.
     pub(crate) fn ring_ptrs(&self) -> [RingPtr; N] {
         self.rings.each_ref().map(Ring::ptr)
     }
 
-    /// Writes `line` over every line of every ring, with non-temporal stores: the writes fault
-    /// the pages in, and leave the rings out of the cache.
-    pub(crate) fn fill(&mut self, line: &Line) {
+    /// Touches every page and orders initialization before endpoint handoff.
+    pub(crate) fn fill<T: Copy>(&mut self, value: T) {
         for ring in &mut self.rings {
-            ring.fill(line);
+            ring.fill(value);
         }
         // Orders the non-temporal stores before whatever hands the ends to other threads.
         nt::fence();
