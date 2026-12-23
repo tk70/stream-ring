@@ -66,10 +66,6 @@
 //! consumer.release();
 //! ```
 //!
-//! A successful push reserves space immediately. Call `release` periodically to publish data already in the ring,
-//! or `flush` to include the partial line the producer keeps locally. Dropping the producer flushes it.
-//! For examples of how to hide store latency, see [`lockstep::Producer::release`] or [`independent::Producer::release`].
-//!
 //! # Element types
 //!
 //! `T` must implement `Copy`, have a nonzero size, and require at most 128-byte alignment.
@@ -119,7 +115,8 @@
 pub mod independent;
 /// The channel count is set at compile time. All channels share a capacity and read/write positions.
 ///
-/// One element is `[T; N]`. Slice operations take one equally long slice per channel, matching the layout in memory.
+/// One element is `[T; N] conceptually, although channels are stored separately (structure-of-arrays, SoA)`.
+/// Slice operations take equally long slices per channel, matching the layout in memory.
 /// Counts are per channel.
 ///
 /// All `N` values of an element become visible together. A [`release`](lockstep::Producer::release)

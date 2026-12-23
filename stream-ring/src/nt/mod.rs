@@ -69,8 +69,7 @@ pub(crate) unsafe fn store_line_value(dst: *mut u8, src: *const u8) {
 
 /// Orders earlier non-temporal stores before subsequent stores.
 ///
-/// Call once per batch, before the release store that publishes it. A release
-/// store alone does not order x86-64 streaming stores.
+/// Release store alone does not order x86-64 streaming stores.
 #[inline(always)]
 pub fn fence() {
     imp::fence();
